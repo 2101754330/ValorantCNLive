@@ -1,11 +1,11 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -26,16 +26,18 @@ static class Program
         string data = "";
         int w = 998;
         int h = 628;
+        int ppid = 0;
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i] == "--url") url = args[i + 1];
             else if (args[i] == "--data") data = args[i + 1];
             else if (args[i] == "--width") { int.TryParse(args[i + 1], out w); }
             else if (args[i] == "--height") { int.TryParse(args[i + 1], out h); }
+            else if (args[i] == "--ppid") { int.TryParse(args[i + 1], out ppid); }
         }
         if (url == "" || data == "") return;
         try { Directory.CreateDirectory(data); } catch { }
-        Application.Run(new ShellForm(url, data, w, h));
+        Application.Run(new ShellForm(url, data, w, h, ppid));
     }
 }
 
@@ -65,18 +67,19 @@ class RingForm : Form
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
     [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
 
-    public const int Outset = 18;   // 投影外扩（像素）
-    public const int Radius = 14;   // 圆角半径，需与主窗口 Region 一致
-
+    readonly int outset;
+    readonly int radius;
     readonly int cw, ch, ow, oh;
     IntPtr memDc = IntPtr.Zero;
     IntPtr hBmp = IntPtr.Zero;
     IntPtr oldObj = IntPtr.Zero;
 
-    public RingForm(ShellForm owner, int contentW, int contentH)
+    public RingForm(ShellForm owner, int contentW, int contentH, int cornerRadius, int shadowOutset)
     {
         cw = contentW; ch = contentH;
-        ow = cw + 2 * Outset; oh = ch + 2 * Outset;
+        radius = cornerRadius;
+        outset = shadowOutset;
+        ow = cw + 2 * outset; oh = ch + 2 * outset;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -129,12 +132,12 @@ class RingForm : Form
         byte[] buf = new byte[ow * oh * 4];
         double cx = ow / 2.0, cy = oh / 2.0;
         double hw = cw / 2.0, hh = ch / 2.0;
-        const double SH = 15.0;
-        const double R = Radius;
+        double sh = Math.Max(12.0, outset - 3.0);
+        double r = radius;
         for (int y = 0; y < oh; y++)
         {
             double py = y + 0.5;
-            double tc = (py - Outset) / ch;
+            double tc = (py - outset) / ch;
             if (tc < 0) tc = 0;
             if (tc > 1) tc = 1;
             // 描边颜色：顶部近白 → 底部浅灰（与界面顶栏/底色衔接）
@@ -144,13 +147,13 @@ class RingForm : Form
             for (int x = 0; x < ow; x++)
             {
                 double px = x + 0.5;
-                double qx = Math.Abs(px - cx) - (hw - R);
-                double qy = Math.Abs(py - cy) - (hh - R);
+                double qx = Math.Abs(px - cx) - (hw - r);
+                double qy = Math.Abs(py - cy) - (hh - r);
                 double ax = qx > 0 ? qx : 0;
                 double ay = qy > 0 ? qy : 0;
-                double d = Math.Sqrt(ax * ax + ay * ay) + Math.Min(Math.Max(qx, qy), 0) - R; // <0 在窗内
+                double d = Math.Sqrt(ax * ax + ay * ay) + Math.Min(Math.Max(qx, qy), 0) - r; // <0 在窗内
                 double aS = 0;
-                if (d > 0 && d < SH) { double t = 1 - d / SH; aS = 0.30 * t * t * Math.Sqrt(t); }
+                if (d > 0 && d < sh) { double t = 1 - d / sh; aS = 0.30 * t * t * Math.Sqrt(t); }
                 double outer = (1.6 - d) / 0.8; if (outer > 1) outer = 1; else if (outer < 0) outer = 0;
                 double inner = (d + 1.9) / 1.0; if (inner > 1) inner = 1; else if (inner < 0) inner = 0;
                 double aR = outer * inner;
@@ -169,7 +172,7 @@ class RingForm : Form
     public void MoveTo(int screenX, int screenY)
     {
         if (memDc == IntPtr.Zero) return;
-        POINT dst; dst.X = screenX - Outset; dst.Y = screenY - Outset;
+        POINT dst; dst.X = screenX - outset; dst.Y = screenY - outset;
         SIZE sz; sz.cx = ow; sz.cy = oh;
         POINT src; src.X = 0; src.Y = 0;
         BLENDFUNCTION bf; bf.BlendOp = 0; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = 1;
@@ -200,15 +203,38 @@ class ShellForm : Form
     string baseUrl;
     string dataDir;
     Uri baseUri;
+    int parentPid = 0;
+    int cornerRadius = 14;
+    int shadowOutset = 18;
     System.Windows.Forms.Timer ping;
     int fails = 0;
     bool closingSilently = false;
 
-    public ShellForm(string url, string data, int w, int h)
+    static double GetDpiScale()
+    {
+        try
+        {
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                double s = g.DpiX / 96.0;
+                if (s < 1.0) s = 1.0;
+                if (s > 2.5) s = 2.5;
+                return s;
+            }
+        }
+        catch { return 1.0; }
+    }
+
+    public ShellForm(string url, string data, int w, int h, int ppid)
     {
         baseUrl = url;
         dataDir = data;
+        parentPid = ppid;
         try { baseUri = new Uri(url); } catch { baseUri = null; }
+
+        double scale = GetDpiScale();
+        cornerRadius = (int)Math.Round(14 * scale);
+        shadowOutset = (int)Math.Round(18 * scale);
 
         Text = "同局全员战绩";
         FormBorderStyle = FormBorderStyle.None;
@@ -226,9 +252,15 @@ class ShellForm : Form
         }
         catch { }
 
-        Size = new Size(w, h);
         Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2);
+        int sw = (int)Math.Round(w * scale);
+        int sh = (int)Math.Round(h * scale);
+        int maxW = Math.Max(640, wa.Width - 24);
+        int maxH = Math.Max(480, wa.Height - 24);
+        if (sw > maxW) sw = maxW;
+        if (sh > maxH) sh = maxH;
+        Size = new Size(sw, sh);
+        Location = new Point(wa.Left + (wa.Width - sw) / 2, wa.Top + (wa.Height - sh) / 2);
 
         try
         {
@@ -240,7 +272,7 @@ class ShellForm : Form
         catch { }
 
         ping = new System.Windows.Forms.Timer();
-        ping.Interval = 1200;
+        ping.Interval = 1500;
         ping.Tick += OnPing;
     }
 
@@ -253,7 +285,7 @@ class ShellForm : Form
             // Win10：再叠一层逐像素 alpha 的抗锯齿外框 + 投影，盖住 Region 的锯齿边
             try
             {
-                ring = new RingForm(this, this.Width, this.Height);
+                ring = new RingForm(this, this.Width, this.Height, cornerRadius, shadowOutset);
                 ring.Build();
                 ring.Show();
                 ring.MoveTo(this.Left, this.Top);
@@ -289,7 +321,25 @@ class ShellForm : Form
     protected override void OnLocationChanged(EventArgs e)
     {
         base.OnLocationChanged(e);
-        if (ring != null) ring.MoveTo(this.Left, this.Top);
+        if (ring != null && this.WindowState != FormWindowState.Minimized)
+        {
+            ring.MoveTo(this.Left, this.Top);
+        }
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (ring == null) return;
+        if (this.WindowState == FormWindowState.Minimized)
+        {
+            if (ring.Visible) ring.Hide();
+        }
+        else
+        {
+            if (!ring.Visible) ring.Show();
+            ring.MoveTo(this.Left, this.Top);
+        }
     }
 
     void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -325,7 +375,7 @@ class ShellForm : Form
         // Win10：用圆角矩形 Region 裁切，再由 RingForm 外框做抗锯齿
         try
         {
-            int d = RingForm.Radius * 2;
+            int d = cornerRadius * 2;
             using (GraphicsPath path = new GraphicsPath())
             {
                 path.AddArc(0, 0, d, d, 180, 90);
@@ -341,6 +391,26 @@ class ShellForm : Form
 
     void OnPing(object sender, EventArgs e)
     {
+        // 优先直接检测父进程存活（零 socket/线程开销），仅无 --ppid 时回退 TCP 探测
+        if (parentPid > 0)
+        {
+            bool alive = false;
+            try
+            {
+                using (Process p = Process.GetProcessById(parentPid))
+                {
+                    alive = !p.HasExited;
+                }
+            }
+            catch { alive = false; }
+            if (!alive)
+            {
+                ping.Stop();
+                closingSilently = true;
+                this.Close();
+            }
+            return;
+        }
         if (baseUri == null) return;
         bool ok = false;
         try
@@ -360,7 +430,6 @@ class ShellForm : Form
         fails++;
         if (fails >= 3)
         {
-            // 后台服务已不在（程序被外部关闭），窗口自行退出
             ping.Stop();
             closingSilently = true;
             this.Close();

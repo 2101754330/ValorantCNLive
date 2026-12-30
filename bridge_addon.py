@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """mitmproxy addon for ValorantCNLive.
 
-- 向 WeGame 助手页(www.wegame.com.cn/helper/valorant/*)的 HTML 里注入 /__agent.js
-- /__agent_cmd  -> 返回命令 JSON (来自 <data>/cmd.json)，同时刷新 agent_seen 时间戳
-- /__agent_sink -> 接收页面里执行结果，追加到 <data>/sink.jsonl
-- 对 wegame 域名去掉 if-none-match/if-modified-since，保证刷新时能拿到完整 HTML 再注入
-- 顺手抓取游戏客户端自己的选人/对局匹配响应（/pregame/v1/matches/<id>、
-  /core-game/v1/matches/<id>），把「玩家 Subject -> 本局英雄 CharacterID」写到
+- 向 WeGame 无畏契约助手页(www.wegame.com.cn/helper/valorant/*)的 HTML 里注入 /__agent.js
+- /__agent_cmd  -> 返回命令 JSON (来自 <data>/cmd.json)，同时刷新 agent_seen 时间戳，并防多标签页/刷新重复派发
+- /__agent_sink -> 接收页面里执行结果，追加到 <data>/sink.jsonl，并标记已完成、清空 cmd.json
+- 仅对 WeGame 无畏契约助手 HTML GET 去掉 if-none-match/if-modified-since，不修改游戏客户端请求头
+- 只读抓取游戏客户端自己的选人/对局匹配响应（/pregame/v1/matches/<id>[/(select|lock)/<agent>]、
+  /core-game/v1/matches/<id>），把「玩家 Subject -> 本局英雄 CharacterID/TeamID」写到
   <data>/match_live.json。这些请求是游戏客户端本来就发的，只读保存，不重放、不修改。
 数据目录由环境变量 VACNL_DATA_DIR 指定。
 """
@@ -15,6 +15,7 @@ import json
 import os
 import re
 import time
+from collections import deque
 
 from mitmproxy import http
 
@@ -26,15 +27,31 @@ ERR_FILE = os.path.join(DATA_DIR, "addon_err.log")
 LIVE_FILE = os.path.join(DATA_DIR, "match_live.json")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-FORCE_FULL_HOSTS = ("wegame.gtimg.com", "game.gtimg.cn", "wegame.com.cn", "val.qq.com")
-MATCH_PATH_RE = re.compile(r"^/(pregame|core-game)/v1/matches/([0-9a-fA-F-]{36})/?$")
+MATCH_PATH_RE = re.compile(
+    r"^/(pregame|core-game)/v1/matches/([0-9a-fA-F-]{36})(?:/(?:select|lock)/[0-9a-fA-F-]{36})?/?$"
+)
+BODY_CLOSE_RE = re.compile(r"</body>", re.IGNORECASE)
+
 _live_memo = {"match_id": "", "sig": "", "ts": 0.0}
+_dispatched = {}              # cmd_id -> dispatch timestamp (anti-duplicate lease)
+_finished_q = deque(maxlen=256)
+_finished_set = set()
 
 AGENT_JS = r"""
 (function(){
+  try { if (window.top !== window.self) return; } catch(e) {}
   if (window.__vacnlAgent) return; window.__vacnlAgent = true;
-  var done = {}; var fails = 0;
+  var done = {}, doneOrder = []; var fails = 0;
   var CONC = 8, REQ_TIMEOUT = 4000;
+  function markDone(id){
+    if(done[id]) return;
+    done[id] = 1;
+    doneOrder.push(id);
+    if(doneOrder.length > 100){
+      var old = doneOrder.shift();
+      delete done[old];
+    }
+  }
   function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
   async function postSink(out){
     for(var k=0;k<2;k++){
@@ -89,7 +106,7 @@ AGENT_JS = r"""
       var cmd = await r.json();
       fails = 0;
       if(cmd && cmd.id && !done[cmd.id]){
-        done[cmd.id] = 1;
+        markDone(cmd.id);
         var out = {id: cmd.id, ok: true, page: location.href};
         try{
           if(cmd.type === 'batch'){
@@ -119,6 +136,42 @@ def _log_err(msg):
     try:
         with open(ERR_FILE, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _is_wegame_host(host):
+    h = (host or "").lower()
+    return h == "wegame.com.cn" or h.endswith(".wegame.com.cn")
+
+
+def _is_valorant_helper_path(path):
+    pl = (path or "").lower()
+    if "/api/" in pl or pl.startswith("/helper/setting/"):
+        return False
+    return "valorant" in pl
+
+
+def _mark_finished(cmd_id):
+    if not cmd_id:
+        return
+    _dispatched.pop(cmd_id, None)
+    if cmd_id in _finished_set:
+        return
+    if len(_finished_q) == _finished_q.maxlen:
+        evicted = _finished_q[0]
+        _finished_set.discard(evicted)
+    _finished_q.append(cmd_id)
+    _finished_set.add(cmd_id)
+    try:
+        if os.path.exists(CMD_FILE):
+            with open(CMD_FILE, "rb") as f:
+                cur = json.loads((f.read() or b"null").decode("utf-8", "ignore"))
+            if isinstance(cur, dict) and cur.get("id") == cmd_id:
+                tmp = CMD_FILE + ".done.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(b"null")
+                os.replace(tmp, CMD_FILE)
     except Exception:
         pass
 
@@ -194,10 +247,12 @@ def _save_live_match(kind, match_id, obj):
         mid = (match_id or "").lower()
         now = time.time()
         merged = {}
+        prev_kind = ""
         try:
             with open(LIVE_FILE, "r", encoding="utf-8") as f:
                 prev = json.load(f)
             if isinstance(prev, dict) and str(prev.get("match_id") or "").lower() == mid:
+                prev_kind = str(prev.get("kind") or "")
                 for s, e in (prev.get("players") or {}).items():
                     if isinstance(e, dict):
                         merged[str(s).lower()] = dict(e)
@@ -211,9 +266,11 @@ def _save_live_match(kind, match_id, obj):
                 "team": e.get("team") or old.get("team") or "",
                 "ally": e.get("ally") if e.get("ally") is not None else old.get("ally"),
             }
+        # 一旦进入 core-game，不被延后的 pregame 轮询降级回 pregame
+        final_kind = "core-game" if (kind == "core-game" or prev_kind == "core-game") else kind
         data = {
             "ts": now,
-            "kind": kind,
+            "kind": final_kind,
             "match_id": mid,
             "state": str(obj.get("State") or obj.get("state") or ""),
             "players": merged,
@@ -259,64 +316,92 @@ def _capture_live_match(kind, match_id, resp):
 
 def request(flow: "http.HTTPFlow"):
     try:
+        host = (flow.request.pretty_host or "").lower()
         path = flow.request.path.split("?")[0]
-        if path == "/__agent.js":
-            flow.response = http.Response.make(200, AGENT_JS.encode("utf-8"),
-                                               {"content-type": "application/javascript; charset=utf-8",
-                                                "cache-control": "no-store"})
-            return
-        if path == "/__agent_cmd":
-            try:
-                with open(SEEN_FILE, "w") as f:
-                    f.write(str(time.time()))
-            except Exception:
-                pass
-            data = b"null"
-            try:
-                if os.path.exists(CMD_FILE):
-                    with open(CMD_FILE, "rb") as f:
-                        data = f.read() or b"null"
-            except Exception:
-                pass
-            flow.response = http.Response.make(200, data, {"content-type": "application/json; charset=utf-8",
-                                                            "cache-control": "no-store"})
-            return
-        if path == "/__agent_sink":
-            try:
+        if _is_wegame_host(host):
+            if path == "/__agent.js":
+                flow.response = http.Response.make(200, AGENT_JS.encode("utf-8"),
+                                                   {"content-type": "application/javascript; charset=utf-8",
+                                                    "cache-control": "no-store"})
+                return
+            if path == "/__agent_cmd":
+                now = time.time()
+                try:
+                    with open(SEEN_FILE, "w") as f:
+                        f.write(str(now))
+                except Exception:
+                    pass
+                data = b"null"
+                try:
+                    if os.path.exists(CMD_FILE):
+                        with open(CMD_FILE, "rb") as f:
+                            raw = f.read() or b"null"
+                        parsed = json.loads(raw.decode("utf-8", "ignore"))
+                        if isinstance(parsed, dict) and parsed.get("id"):
+                            cid = str(parsed["id"])
+                            # 清理过期的派发记录
+                            if len(_dispatched) > 64:
+                                for k in list(_dispatched.keys()):
+                                    if now - _dispatched[k] > 120.0:
+                                        _dispatched.pop(k, None)
+                            if cid in _finished_set:
+                                data = b"null"
+                            elif cid in _dispatched and now - _dispatched[cid] < 15.0:
+                                data = b"null"
+                            else:
+                                _dispatched[cid] = now
+                                data = raw
+                except Exception:
+                    data = b"null"
+                flow.response = http.Response.make(200, data, {"content-type": "application/json; charset=utf-8",
+                                                                "cache-control": "no-store"})
+                return
+            if path == "/__agent_sink":
                 body = flow.request.content or b""
-                with open(SINK_FILE, "ab") as f:
-                    f.write(body.replace(b"\n", b" ") + b"\n")
-            except Exception:
-                pass
-            flow.response = http.Response.make(200, b'{"ok":true}', {"content-type": "application/json"})
-            return
-        host = flow.request.pretty_host
-        if any(host.endswith(h) for h in FORCE_FULL_HOSTS):
-            for k in ("if-none-match", "if-modified-since"):
-                if k in flow.request.headers:
-                    del flow.request.headers[k]
-            flow.request.headers["cache-control"] = "no-cache"
+                try:
+                    with open(SINK_FILE, "ab") as f:
+                        f.write(body.replace(b"\n", b" ") + b"\n")
+                except Exception:
+                    pass
+                try:
+                    obj = json.loads(body.decode("utf-8", "ignore"))
+                    if isinstance(obj, dict) and obj.get("id"):
+                        _mark_finished(str(obj["id"]))
+                except Exception:
+                    pass
+                flow.response = http.Response.make(200, b'{"ok":true}', {"content-type": "application/json"})
+                return
+            # 仅对 WeGame 无畏契约助手页 HTML GET 去缓存，保证刷新能拿到完整 HTML 注入；绝不改动游戏或 API 请求头
+            if flow.request.method == "GET" and _is_valorant_helper_path(path):
+                for k in ("if-none-match", "if-modified-since"):
+                    if k in flow.request.headers:
+                        del flow.request.headers[k]
+                flow.request.headers["cache-control"] = "no-cache"
     except Exception as e:
         _log_err("REQ " + repr(e))
 
 
 def response(flow: "http.HTTPFlow"):
     try:
-        host = flow.request.pretty_host
+        host = (flow.request.pretty_host or "").lower()
+        path = flow.request.path.split("?")[0]
         # 1) 保存游戏客户端自己的选人/对局匹配响应（只读，不改响应）
         if host.endswith(".val.qq.com") or host == "val.qq.com":
-            mm = MATCH_PATH_RE.match(flow.request.path.split("?")[0])
+            mm = MATCH_PATH_RE.match(path)
             if mm and flow.response is not None and getattr(flow.response, "status_code", 0) == 200:
                 _capture_live_match(mm.group(1), mm.group(2), flow.response)
-        # 2) 给 WeGame 助手页注入桥接脚本
-        ct = (flow.response.headers.get("content-type") or "").lower() if flow.response is not None else ""
-        if "text/html" in ct and "wegame.com.cn" in host:
+            return
+        # 2) 仅给 WeGame 无畏契约助手页注入桥接脚本（避免向商店页/设置页/其他游戏页注入）
+        if flow.response is None or not _is_wegame_host(host) or not _is_valorant_helper_path(path):
+            return
+        ct = (flow.response.headers.get("content-type") or "").lower()
+        if "text/html" in ct:
             raw = flow.response.content or b""
             if b"__agent.js" not in raw:
                 html = raw.decode("utf-8", "replace")
-                inject = '<script src="/__agent.js?v=3"></script>'
-                if "</body>" in html:
-                    html = html.replace("</body>", inject + "</body>", 1)
+                inject = '<script src="/__agent.js?v=4"></script>'
+                if BODY_CLOSE_RE.search(html):
+                    html = BODY_CLOSE_RE.sub(lambda m: inject + m.group(0), html, count=1)
                 else:
                     html += inject
                 flow.response.content = html.encode("utf-8")

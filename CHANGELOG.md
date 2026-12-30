@@ -2,6 +2,27 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## v1.0.4 — 2026-12-31
+
+### 修复
+
+- **长对局日志 > 2MB 漏人 / 死循环刷新**：`recent_subjects()` 不再固定截断末尾 2MB，改为从文件尾按块倒查最近一次 `PREGAME` 并向前保留 4MB 窗口，与正式查询完全一致（11MB+ 长日志仅需 ~15ms）。
+- **最小化挂机被误杀退出**：`VacShell.exe` 改用 `--ppid` 监测父进程存活、Python 主程序直接监测 `VacShell.exe` 子进程句柄，不再依赖 15 秒 JS 定时器心跳，彻底避免最小化后 Chromium 后台定时器节流导致程序中途退出。
+- **英雄识别与对局匹配精度**：
+  - 从日志提取本局唯一 `matchId`（`CoreGame_FetchMatch` / `Pregame_GetMatch`），同时用于校验 `match_live.json` 与精确匹配 WeGame `GetRecentBattles` 的 `matchId`，彻底杜绝跨局串英雄；
+  - 抓包正则补充 `/pregame/v1/matches/<id>/(select|lock)/<agent>`，且不再把 `core-game` 降级回 `pregame`；抓包得到的官方分队与全员名单现在优先覆盖日志时间启发式；
+  - 修复盖可内部代号大小写不匹配（`AggroBot_PC_C` vs `Aggrobot`），改为忽略大小写查找；
+  - 选人阶段（尚未切入对局）即可补全组队好友；多账号切换时优先使用日志中的 `self_subject`，避免 WeGame 与客户端账号不同时串成 11 人。
+- **连接 / 刷新 / 断开并发竞态与错误提示**：加入会话代数与桥互斥锁，`batch()` 支持即时取消并完成后自动清空 `cmd.json`；刷新/连接出错时顶部红色横幅展示完整错误信息，不再被 200px 状态胶囊截断。
+- **高 DPI 与 PowerShell 打包脚本兼容**：`VacShell.exe` 按系统 DPI 缩放窗口与圆角并限制在屏幕工作区内，Win10 最小化时同步隐藏外框；`build.ps1`、`host\build_host.ps1`、`scripts\first_push.ps1` 补充 UTF-8 BOM，修复中文 Windows PowerShell 5.1 解析报错。
+
+### 安全与性能
+
+- **回环绑定 + 域名白名单解密**：`mitmdump` 显式加 `--listen-host 127.0.0.1`（不再监听 `*:8080`），并加 `--allow-hosts` 仅解密 `wegame.com.cn` 与 `*-glz-*.val.qq.com`，豆包、飞书等证书锁定应用直接 TCP 透传；不再修改游戏客户端请求头。
+- **不误杀无关端口进程 + 兼容 PAC 代理**：端口被其他软件占用时自动切换空闲本机端口（仅清理本程序残留进程）；连接期间临时移除 `AutoConfigURL`（PAC）并在断开时按快照完整还原；增加单实例互斥锁；`mitm.out.log` 超 1MB 自动轮转并及时关闭句柄。
+- **查询提速 ~30%**：`GetBattleReport` 已自带 `damageAvg`（与 `GetRadarInfo.round_average_hurt` 完全一致），移除 10 次冗余 `GetRadarInfo` 请求并缓存当前幕 `GetSeasons`，每轮查询从 42 次降至 30 次；addon 仅注入无畏契约助手页 HTML 并防多标签页/刷新重复派发。
+- **数据与界面优化**：精准区分真实 `K/D`（`kills/deaths`）与 `KDA`，常用特工准确标注 `KDA`；新号 `ACS=0` 显示为 `—` 且不拉低全队均 ACS；详情与近期对局地图代号转为国服官方中文名；点击切换玩家不再重建整表 DOM，`/api/state` 增加版本号避免每秒重复传全量数据。
+
 ## v1.0.3 — 2026-12-31
 
 ### 修复

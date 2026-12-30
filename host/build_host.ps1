@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     编译无边框圆角窗口宿主 host\VacShell.cs -> shell\VacShell.exe

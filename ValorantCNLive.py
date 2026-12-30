@@ -58,6 +58,13 @@ URL_VAL = "/api/v1/wegame.pallas.game.ValBattle/"
 URL_CAR = "/api/v1/wegame.web.val.ValCareerData/"
 URL_PXY = "/api/v1/wegame.pallas.game.ValProxy/"
 
+# 仅对 WeGame 与游戏客户端对局匹配域名启用 TLS 解密，其他本机应用（豆包/飞书/浏览器等）全部直连透传
+MITM_ALLOW_HOSTS = (
+    r"^(?:www\.)?wegame\.com\.cn(?::\d+)?$",
+    r"^[a-z0-9-]+-glz-[a-z0-9-]+\.val\.qq\.com(?::\d+)?$",
+)
+MITM_LOG_MAX_BYTES = 1024 * 1024
+
 SUBJ_RE = re.compile(
     r"Subject had empty display name\.\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 # 连续两局撞到同一批对手时，已缓存过显示名的对手不会再打 Subject 警告，
@@ -72,6 +79,11 @@ GAMENAME_RE = re.compile(r"GameName=([^,\r\n]*), TagLine=")
 SPAWN_RE = re.compile(r"Connection restored player=(.+?) (?:alive|managedDropOut)=")
 SPAWNED_RE = re.compile(r"spawned=([A-Za-z0-9]+)_PC_C")
 GETPLAYER_RE = re.compile(r"Pregame_GetPlayer[^\n]*?/players/([0-9a-fA-F-]{36})")
+PARTY_PLAYER_RE = re.compile(r"Party_FetchPlayer[^\n]*?/players/([0-9a-fA-F-]{36})")
+PREGAME_MATCH_RE = re.compile(r"QueryName:\s*\[Pregame_GetMatch\][^\n]*?/pregame/v1/matches/([0-9a-fA-F-]{36})")
+COREGAME_MATCH_RE = re.compile(r"QueryName:\s*\[CoreGame_FetchMatch\][^\n]*?/core-game/v1/matches/([0-9a-fA-F-]{36})")
+MATCH_URL_FALLBACK_RE = re.compile(r"/(?:core-game|pregame)/v1/matches/([0-9a-fA-F-]{36})")
+MAP_LOAD_RE = re.compile(r"LogMapLoadModel:\s*Update:\s*\[Map Name:\s*([A-Za-z0-9_]+)\s*\|")
 CURCHAR_RE = re.compile(r"Current character:\s*(?:Default__)?([A-Za-z0-9]+)_PC_C")
 LOCK_RE = re.compile(r"Pregame_(?:Lock|Select)Character[^\n]*?/(?:lock|select)/([0-9a-fA-F-]{36})")
 # 日志里同一局内队友和对手的 Subject 是分两批写入的：队友在 PREGAME 后 0~10 秒内，
@@ -120,9 +132,9 @@ AGENT_NAMES = {
     "8e253930-4c05-31dd-1b6c-968525494517": "幽影",
     "add6443a-41bd-e414-f6ad-e58d267f4e95": "捷风",
 }
-# 日志里的英雄内部代号（xxx_PC_C）-> 中文名
+# 日志里的英雄内部代号（xxx_PC_C）-> 中文名（查找时忽略大小写，兼容 AggroBot 等写法）
 CODENAME_CN = {
-    "Aggrobot": "盖可", "BountyHunter": "黑梦", "Breach": "铁臂", "Cable": "钢锁", "Cashew": "钛狐",
+    "AggroBot": "盖可", "BountyHunter": "黑梦", "Breach": "铁臂", "Cable": "钢锁", "Cashew": "钛狐",
     "Clay": "雷兹", "Deadeye": "尚勃勒", "Grenadier": "K/O", "Guide": "斯凯", "Gumshoe": "零",
     "Hunter": "猎枭", "Iris": "迷核", "Miks": "迷核", "Killjoy": "奇乐", "Mage": "海神",
     "Nox": "维斯", "Pandemic": "蝰蛇", "Paprika": "遐思", "Hush": "遐思", "Phoenix": "不死鸟",
@@ -130,7 +142,52 @@ CODENAME_CN = {
     "Sprinter": "霓虹", "Stealth": "夜露", "Terra": "幻棱", "Thorne": "贤者", "Vampire": "芮娜",
     "Wraith": "幽影", "Wushu": "捷风",
 }
+CODENAME_CN_LOW = {k.lower(): v for k, v in CODENAME_CN.items()}
 AGENT_CN_SET = set(AGENT_NAMES.values()) | set(CODENAME_CN.values())
+
+# 地图内部代号 -> 国服中文名（valorant-api.com /v1/maps?language=zh-CN）
+MAP_NAMES = {
+    "Ascent": "亚海悬城",
+    "Bonsai": "霓虹町",
+    "Canyon": "裂变峡谷",
+    "Duality": "源工重镇",
+    "Foxtrot": "微风岛屿",
+    "Infinity": "幽邃地窟",
+    "Jam": "莲华古城",
+    "Juliett": "日落之城",
+    "Pitt": "深海明珠",
+    "Plummet": "天枢云阙",
+    "Port": "森寒冬港",
+    "Rook": "盐海矿镇",
+    "Triad": "隐世修所",
+    "HURM_Alley": "商街",
+    "HURM_Bowl": "古城",
+    "HURM_Helix": "渔市",
+    "HURM_HighTide": "乱次元",
+    "HURM_Yard": "小镇",
+    "AbilityDraft": "异变轮战",
+    "Skirmish_A": "斗牛 1",
+    "Skirmish_B": "斗牛 2",
+    "Skirmish_C": "斗牛 3",
+    "Skirmish_D": "斗牛 4",
+    "Skirmish_E": "斗牛 5",
+    "NPEV2": "基础训练",
+    "Range": "靶场",
+    "RangeV2": "靶场",
+}
+MAP_NAMES_LOW = {k.lower(): v for k, v in MAP_NAMES.items()}
+NON_MATCH_MAPS = {"init", "mainmenuv2", "characterselectpersistentlevel"}
+
+
+def map_label(code):
+    raw = str(code or "").strip().split("/")[-1]
+    if not raw:
+        return ""
+    return MAP_NAMES_LOW.get(raw.lower(), raw)
+
+
+def _norm_id(s):
+    return re.sub(r"[^0-9a-f]", "", str(s or "").lower())
 
 
 def rank_label(t):
@@ -232,15 +289,53 @@ def _last_pregame_boundary(txt):
 
 
 def _read_log_text(log_path, tail_bytes=0):
-    """读取游戏日志；tail_bytes>0 时只读文件末尾一段（轮询用，避免每次扫描整份 5MB+ 日志）。"""
+    """读取游戏日志。
+
+    当 tail_bytes==0 且文件较大（>4MB）时，从文件尾按块倒查最近一次 `to PREGAME`，
+    并往前多保留 4MB（用于回查选人前的 MMR_FetchPlayer 组队好友与 self_subject），
+    同时在需要时补读文件开头的 256KB；既避免每次扫描整份 10MB+ 日志，
+    也杜绝固定 2MB 截断导致长对局丢掉 PREGAME / 组队好友的问题。
+    """
     try:
         p = Path(log_path)
-        if tail_bytes and p.stat().st_size > tail_bytes:
+        sz = p.stat().st_size
+        if tail_bytes and sz > tail_bytes:
             with open(p, "rb") as f:
                 f.seek(-int(tail_bytes), os.SEEK_END)
                 raw = f.read()
             return raw.decode("utf-8", "ignore")
-        return p.read_text(encoding="utf-8", errors="ignore")
+        if sz <= 4_500_000:
+            return p.read_text(encoding="utf-8", errors="ignore")
+        marker = b"to PREGAME"
+        lookback = 4_000_000
+        chunk = 2_000_000
+        with open(p, "rb") as f:
+            end = sz
+            found = -1
+            while end > 0:
+                start = max(0, end - chunk)
+                read_end = min(sz, end + len(marker))
+                f.seek(start)
+                buf = f.read(read_end - start)
+                pos = buf.rfind(marker)
+                if pos >= 0:
+                    found = start + pos
+                    break
+                end = start
+            if found >= 0:
+                win_start = max(0, found - lookback)
+                if win_start == 0:
+                    f.seek(0)
+                    return f.read().decode("utf-8", "ignore")
+                f.seek(win_start)
+                tail_raw = f.read()
+                head_raw = b""
+                if b"Pregame_GetPlayer" not in tail_raw and b"Party_FetchPlayer" not in tail_raw:
+                    f.seek(0)
+                    head_raw = f.read(min(262_144, win_start))
+                return (head_raw + b"\n" + tail_raw).decode("utf-8", "ignore")
+            f.seek(0)
+            return f.read().decode("utf-8", "ignore")
     except Exception:
         return ""
 
@@ -248,14 +343,13 @@ def _read_log_text(log_path, tail_bytes=0):
 def recent_subjects(log_path, n=10):
     """当前这一局的 subject 名单（自己除外，由 query_all 补在最前面）。
 
-    名单顺序：组队好友 + 本局队友 + 对手；自己的好友不在 Subject 日志里，
-    由 log_match_info 从 MMR_FetchPlayer 查询日志里补回来。
+    与 log_match_info() 使用同一套智能窗口读取逻辑，保证轮询检测与正式查询完全一致。
     """
-    return (log_match_info(log_path, n, tail_bytes=2_000_000).get("subjects") or [])[:n]
+    return (log_match_info(log_path, n).get("subjects") or [])[:n]
 
 
 def log_match_info(log_path, n=10, tail_bytes=0):
-    """当前这一局名单 + 从日志里能直接看出的「本局英雄」线索。
+    """当前这一局名单 + 从日志里能直接看出的「本局英雄 / 场次 ID / 地图」线索。
 
     名单/分队的日志依据：
       * PREGAME 之后 0~10 秒内写入的 Subject 是队友，约 40~80 秒后写入的是对手；
@@ -264,24 +358,16 @@ def log_match_info(log_path, n=10, tail_bytes=0):
         「Notified to update friend `<Subject>`'s presence」；把它们按首次出现时间并入名单；
       * 组队好友（本地社交里已认识）不会触发「Subject had empty display name」，
         只会在 MMR_FetchPlayer 的 /mmr/v1/players/<uid> 查询里和「自己」成批出现。
-        好友的 Subject 会在选人前被查出来，补进队伍最前面。
+        好友的 Subject 会在选人前被查出来，补进队伍最前面（选人阶段即可显示）。
 
-    日志里英雄信息的三个来源（只有 WeGame 查不到本局战绩时才用）：
-      1. 选人/开局后 DisplayNameManager 会给部分玩家把显示名刷成英雄名（如 GameName=捷风），
-         紧随在该玩家的 Subject 日志之后，按顺序归属到最近的 Subject（对手/未显示真名的队友）；
-      2. 队友的显示名先写成「玩家1/玩家2…」，随后被刷新成英雄名（有的直接就是英雄名），
-         按占位名之后第 k 个刷新值还原该队友的英雄；
-      3. 对局中的 "[ReconnectSpectate] Connection restored player=<显示名> ... spawned=<代号>_PC_C_xxx"，
-         把显示名对应到英雄代号（显示名与 WeGame 昵称一致，如「厉沧澜」）；
-      4. 自己锁定的英雄（Pregame_SelectCharacter/LockCharacter URL 里的英雄 UUID 或 Current character）。
     返回 dict：subjects / pregame_local / pregame_epoch / end_local / end_epoch /
-              by_subject / spawn_by_name / self_subject / self_agent /
-              early / late / party / team_of。
+              match_id / map_name / dodged / by_subject / spawn_by_name /
+              self_subject / self_agent / early / late / party / team_of。
     """
     info = {"subjects": [], "pregame_local": "", "pregame_epoch": 0.0,
-            "end_local": "", "end_epoch": 0.0, "by_subject": {},
-            "spawn_by_name": {}, "self_subject": "", "self_agent": "", "early": [], "late": [],
-            "party": [], "team_of": {}}
+            "end_local": "", "end_epoch": 0.0, "match_id": "", "map_name": "", "dodged": False,
+            "by_subject": {}, "spawn_by_name": {}, "self_subject": "", "self_agent": "",
+            "early": [], "late": [], "party": [], "team_of": {}}
     txt = _read_log_text(log_path, tail_bytes)
     if not txt:
         return info
@@ -291,6 +377,12 @@ def log_match_info(log_path, n=10, tail_bytes=0):
         pass
     if gm2 is not None:
         info["self_subject"] = gm2.group(1).lower()
+    else:
+        pm_self = None
+        for pm_self in PARTY_PLAYER_RE.finditer(txt):
+            pass
+        if pm_self is not None:
+            info["self_subject"] = pm_self.group(1).lower()
 
     m, _ls, le, t0raw = _last_pregame_boundary(txt)
     if t0raw is not None:
@@ -314,6 +406,27 @@ def log_match_info(log_path, n=10, tail_bytes=0):
                 break
         info["subjects"] = list(reversed(seen))
 
+    # 本局唯一 match_id：优先 CoreGame_FetchMatch / Pregame_GetMatch，排除延迟到达的上一局 RMS 推送
+    if m is not None:
+        cm_id = None
+        for cm_id in COREGAME_MATCH_RE.finditer(seg):
+            pass
+        if cm_id is not None:
+            info["match_id"] = cm_id.group(1).lower()
+        else:
+            pm_id = None
+            for pm_id in PREGAME_MATCH_RE.finditer(seg):
+                pass
+            if pm_id is not None:
+                info["match_id"] = pm_id.group(1).lower()
+            else:
+                for line in seg.splitlines():
+                    if "LogRMSService" in line:
+                        continue
+                    fm = MATCH_URL_FALLBACK_RE.search(line)
+                    if fm:
+                        info["match_id"] = fm.group(1).lower()
+
     lm = None
     for lm in LOCK_RE.finditer(seg):
         pass
@@ -324,18 +437,20 @@ def log_match_info(log_path, n=10, tail_bytes=0):
         for cm in CURCHAR_RE.finditer(seg):
             pass
         if cm is not None:
-            info["self_agent"] = CODENAME_CN.get(cm.group(1), "")
+            info["self_agent"] = CODENAME_CN_LOW.get(cm.group(1).lower(), "")
 
-    # 逐行解析 DisplayNameManager 的 Subject / GameName 记录，以及 Connection restored 行
+    # 逐行解析 DisplayNameManager 的 Subject / GameName 记录，以及 Connection restored / 地图行
     seg_lines = seg.splitlines()
     ing_raw = None
+    dodged = False
     for line in seg_lines:
-        if "Loopstate changed" in line and " to INGAME" in line:
-            ing_raw = _log_line_dt(line)
-            break
-    # 本局结束时间（INGAME -> MENUS）：用来判断 WeGame 近期战绩里的某场是不是「这一局」，
-    # 而不是这局之后又打的另一局（此前会把后一局英雄混进本局，导致一队两个捷风）。
-    end_raw = None
+        if "Loopstate changed" in line:
+            if " to INGAME" in line and ing_raw is None:
+                ing_raw = _log_line_dt(line)
+            elif "PREGAME to MENUS" in line and ing_raw is None:
+                dodged = True
+    info["dodged"] = dodged
+    # 本局结束时间（INGAME -> MENUS）：作为 matchId 缺失时的备用时间窗边界
     if t0raw is not None:
         for line in seg_lines:
             if "Loopstate changed" in line and "INGAME to MENUS" in line:
@@ -353,6 +468,11 @@ def log_match_info(log_path, n=10, tail_bytes=0):
     pending = None
     spawn_by_name = {}
     for i, line in enumerate(seg_lines):
+        mm_map = MAP_LOAD_RE.search(line)
+        if mm_map:
+            raw_map = mm_map.group(1).strip()
+            if raw_map.lower() not in NON_MATCH_MAPS:
+                info["map_name"] = map_label(raw_map)
         sm = SUBJ_RE.search(line)
         if sm:
             s = sm.group(1).lower()
@@ -390,7 +510,7 @@ def log_match_info(log_path, n=10, tail_bytes=0):
             pm = SPAWN_RE.search(line)
             sp = SPAWNED_RE.search(line)
             if pm and sp:
-                cn = CODENAME_CN.get(sp.group(1))
+                cn = CODENAME_CN_LOW.get(sp.group(1).lower())
                 nm = pm.group(1).strip().lower()
                 if cn and nm:
                     spawn_by_name[nm] = cn
@@ -399,10 +519,31 @@ def log_match_info(log_path, n=10, tail_bytes=0):
     early = []
     late = []
     party = []
-    if m is not None and first:
+    if m is not None:
         ordered = sorted(first.keys(), key=lambda s: (first[s][1], first[s][0]))
         early = [s for s in ordered if first[s][1] <= TEAM_BATCH_GAP_SECONDS]
         late = [s for s in ordered if first[s][1] > TEAM_BATCH_GAP_SECONDS]
+
+        def _collect_party(cur_early):
+            if t0raw is None:
+                return []
+            missing = 4 - len(cur_early)
+            if missing <= 0:
+                return []
+            cand = {}
+            for mm in MMR_FETCH_RE.finditer(txt):
+                ls2 = txt.rfind("\n", 0, mm.start()) + 1
+                qdt = _log_line_dt(txt[ls2:ls2 + 40])
+                if qdt is None:
+                    continue
+                u = mm.group(1).lower()
+                if not u or u == info["self_subject"] or u in first:
+                    continue
+                gap = (t0raw - qdt).total_seconds()
+                if 0 <= gap <= PARTY_LOOKBACK_SECONDS and (u not in cand or gap < cand[u]):
+                    cand[u] = gap
+            return sorted(cand.keys(), key=lambda u: cand[u])[:missing]
+
         if late:
             # 真正的对局：队友最多 4 人（自己之外），对手最多 5 人
             early = early[:4]
@@ -458,28 +599,15 @@ def log_match_info(log_path, n=10, tail_bytes=0):
                     if ph_sub:
                         ph_sub.sort()
                         by_subject[ph_sub[-1][1]] = nm
-            # ---- 组队好友：选人前一段时间内被 MMR_FetchPlayer 查过、又不在本局 Subject 里的玩家 ----
-            if t0raw is not None:
-                cand = {}
-                for mm in MMR_FETCH_RE.finditer(txt):
-                    ls2 = txt.rfind("\n", 0, mm.start()) + 1
-                    qdt = _log_line_dt(txt[ls2:ls2 + 40])
-                    if qdt is None:
-                        continue
-                    u = mm.group(1).lower()
-                    if not u or u == info["self_subject"] or u in first:
-                        continue
-                    gap = (t0raw - qdt).total_seconds()
-                    if 0 <= gap <= PARTY_LOOKBACK_SECONDS and (u not in cand or gap < cand[u]):
-                        cand[u] = gap
-                missing = 4 - len(early)
-                if missing > 0:
-                    party = sorted(cand.keys(), key=lambda u: cand[u])[:missing]
+            party = _collect_party(early)
             info["subjects"] = (party + early + late)[:n]
         else:
-            # 只看到第一批（选人取消/秒退，还没进游戏）：保持原样返回，不补好友
-            early = early[:n]
-            info["subjects"] = early
+            # 选人阶段（尚未切 INGAME，对手名单还没写入）：未秒退时同样补齐组队好友
+            early = early[:4]
+            if not dodged:
+                party = _collect_party(early)
+            info["subjects"] = (party + early)[:n]
+
         team_of = {}
         if info["self_subject"]:
             team_of[info["self_subject"]] = 0
@@ -499,12 +627,11 @@ def log_match_info(log_path, n=10, tail_bytes=0):
     return info
 
 
-def load_live_match(pregame_local="", pregame_epoch=0.0):
+def load_live_match(pregame_local="", pregame_epoch=0.0, match_id=""):
     """读取 bridge_addon 抓到的本局选人/对局匹配数据（match_live.json）。
 
     返回 {subject: {"agent": 中文英雄名, "team": "Blue"/"Red"/"", "ally": True/False/None}}
-    只接受不早于本局选人开始（pregame_epoch / pregame_local，提前 15 秒容差）的抓包；
-    没有选人时间时只认 4 小时内。
+    优先按 match_id 精确校验，其次按选人开始时间（pregame_epoch / pregame_local，提前 15 秒容差）过滤。
     """
     try:
         obj = json.loads(LIVE_FILE.read_text(encoding="utf-8"))
@@ -516,19 +643,27 @@ def load_live_match(pregame_local="", pregame_epoch=0.0):
         ts = float(obj.get("ts") or 0)
     except Exception:
         ts = 0.0
-    t0 = 0.0
-    try:
-        if pregame_epoch and float(pregame_epoch) > 0:
-            t0 = float(pregame_epoch)
-        elif pregame_local:
-            t0 = time.mktime(time.strptime(pregame_local, "%Y-%m-%d %H:%M:%S"))
-    except Exception:
-        t0 = 0.0
-    if t0 > 0:
-        if ts < t0 - 15:
+    want_mid = _norm_id(match_id)
+    got_mid = _norm_id(obj.get("match_id") or "")
+    if want_mid and got_mid:
+        if want_mid != got_mid:
             return {}
-    elif ts < time.time() - 4 * 3600:
-        return {}
+        if ts and ts < time.time() - 6 * 3600:
+            return {}
+    else:
+        t0 = 0.0
+        try:
+            if pregame_epoch and float(pregame_epoch) > 0:
+                t0 = float(pregame_epoch)
+            elif pregame_local:
+                t0 = time.mktime(time.strptime(pregame_local, "%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            t0 = 0.0
+        if t0 > 0:
+            if ts < t0 - 15:
+                return {}
+        elif ts < time.time() - 4 * 3600:
+            return {}
     players = obj.get("players") or {}
     if not isinstance(players, dict):
         return {}
@@ -651,8 +786,11 @@ class Bridge:
     def __init__(self, log=print):
         self.log = log
         self.proc = None
+        self.proxy_port = PROXY_PORT
         self._sink_pos = 0
         self._sink_buf = b""
+        self._season_cache = None     # (ts, sid, season_name)
+        self._me_cache = None         # (ts, role_info_dict)
         self.state = "idle"   # idle | waiting | connected
         for d in (DATA_DIR, RUNTIME_DIR, CONF_DIR):
             d.mkdir(parents=True, exist_ok=True)
@@ -660,39 +798,88 @@ class Bridge:
     # ---- leftover cleanup (crash recovery) ----
     def cleanup_leftover(self):
         c = cfg_load()
-        if c.get("proxy_snapshot"):
+        snap = c.get("proxy_snapshot")
+        prev_port = int(c.get("last_proxy_port") or PROXY_PORT)
+        if snap:
             self.restore_proxy()
             self.log("已恢复上次残留的系统代理设置")
         self.remove_ca()
-        if self._port_open():
-            self._kill_port_owner()
+        if self._port_open(prev_port):
+            self._kill_own_port_owner(prev_port)
 
     # ---- mitmproxy ----
-    def _port_open(self):
+    def _port_open(self, port=None):
+        p = int(port or self.proxy_port)
         try:
-            with socket.create_connection(("127.0.0.1", PROXY_PORT), 0.25):
+            with socket.create_connection(("127.0.0.1", p), 0.25):
                 return True
         except Exception:
             return False
 
-    def _kill_port_owner(self):
+    @staticmethod
+    def _pick_free_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    @staticmethod
+    def _rotate_log(path, max_bytes=MITM_LOG_MAX_BYTES):
         try:
-            out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                  "(Get-NetTCPConnection -State Listen -LocalPort %d | Select-Object -First 1).OwningProcess" % PROXY_PORT],
-                                 capture_output=True, text=True, creationflags=NO_WINDOW).stdout.strip()
-            if out.isdigit():
-                subprocess.run(["taskkill", "/PID", out, "/F"], capture_output=True, creationflags=NO_WINDOW)
+            p = Path(path)
+            if p.exists() and p.stat().st_size > max_bytes:
+                bak = p.with_suffix(p.suffix + ".old")
+                try:
+                    os.replace(p, bak)
+                except Exception:
+                    p.write_bytes(b"")
         except Exception:
             pass
+
+    def _kill_own_port_owner(self, port=None):
+        """仅当监听端口属于本程序残留的 mitmdump/ValorantCNLive 时才结束它；绝不误杀其他软件。"""
+        p = int(port or self.proxy_port)
+        try:
+            ps = (
+                "$pid0 = (Get-NetTCPConnection -State Listen -LocalPort %d -ErrorAction SilentlyContinue "
+                "| Select-Object -First 1).OwningProcess; "
+                "if ($pid0) { "
+                "$pr = Get-CimInstance Win32_Process -Filter \"ProcessId=$pid0\" -ErrorAction SilentlyContinue; "
+                "if ($pr) { Write-Output ($pid0.ToString() + '|' + $pr.Name + '|' + $pr.CommandLine) } }"
+                % p
+            )
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                                 capture_output=True, text=True, creationflags=NO_WINDOW, timeout=8).stdout.strip()
+            if not out or "|" not in out:
+                return False
+            parts = out.split("|", 2)
+            pid_s = parts[0].strip()
+            name = (parts[1] if len(parts) > 1 else "").strip().lower()
+            cmd = (parts[2] if len(parts) > 2 else "").strip().lower()
+            is_ours = (
+                name in ("mitmdump.exe", "valorantcnlive.exe", "valorantcnlive.runner.exe")
+                or ("--mitmdump" in cmd)
+                or ("bridge_addon.py" in cmd)
+            )
+            if is_ours and pid_s.isdigit():
+                subprocess.run(["taskkill", "/PID", pid_s, "/T", "/F"],
+                               capture_output=True, creationflags=NO_WINDOW, timeout=8)
+                return True
+        except Exception:
+            pass
+        return False
 
     def start_mitm(self):
         if not FROZEN and not MITMDUMP.exists():
             raise RuntimeError("未安装运行环境，请先双击 install.bat（需要联网，约 1 分钟）")
         if not ADDON_FILE.exists():
             raise RuntimeError("缺少 bridge_addon.py（应与本程序同目录）")
-        if self._port_open():
-            self._kill_port_owner()
-            time.sleep(1.0)
+        self.proxy_port = PROXY_PORT
+        if self._port_open(self.proxy_port):
+            if self._kill_own_port_owner(self.proxy_port):
+                time.sleep(0.8)
+            if self._port_open(self.proxy_port):
+                self.proxy_port = self._pick_free_port()
+                self.log("端口 %d 已被其他软件占用，自动改用本机空闲端口 %d" % (PROXY_PORT, self.proxy_port))
         try:
             (RUNTIME_DIR / "sink.jsonl").write_bytes(b"")
             (RUNTIME_DIR / "cmd.json").write_text("null", encoding="utf-8")
@@ -702,13 +889,20 @@ class Bridge:
             pass
         self._sink_pos = 0
         self._sink_buf = b""
+        self._rotate_log(DATA_DIR / "mitm.out.log")
+        self._rotate_log(DATA_DIR / "mitm.err.log")
         env = os.environ.copy()
         env["VACNL_DATA_DIR"] = str(RUNTIME_DIR)
         env["VACNL_MITM_LOG"] = str(DATA_DIR / "mitm.out.log")
-        out = open(DATA_DIR / "mitm.out.log", "ab")
-        err = open(DATA_DIR / "mitm.err.log", "ab")
-        common = ["-p", str(PROXY_PORT), "--set", "confdir=%s" % CONF_DIR,
-                  "-s", str(ADDON_FILE), "--set", "connection_strategy=lazy"]
+        common = [
+            "--listen-host", "127.0.0.1",
+            "-p", str(self.proxy_port),
+            "--set", "confdir=%s" % CONF_DIR,
+            "-s", str(ADDON_FILE),
+            "--set", "connection_strategy=lazy",
+        ]
+        for pat in MITM_ALLOW_HOSTS:
+            common += ["--allow-hosts", pat]
         if FROZEN:
             # 同一个 exe 以 --mitmdump 模式再起一个子进程来跑 mitmproxy；
             # 优先用启动时缓存好的副本（原 exe 被移动/删除也能正常拉起）
@@ -717,22 +911,23 @@ class Bridge:
             args = [exe_for_child, "--mitmdump"] + common
         else:
             args = [str(MITMDUMP)] + common
-        try:
-            self.proc = subprocess.Popen(args, env=env, stdout=out, stderr=err,
-                                         creationflags=NO_WINDOW if os.name == "nt" else 0)
-        except OSError as e:
-            if FROZEN and args[0] != sys.executable and Path(sys.executable).exists():
-                # 缓存副本启动失败时退回原 exe 路径
-                args[0] = sys.executable
+        with open(DATA_DIR / "mitm.out.log", "ab") as out, open(DATA_DIR / "mitm.err.log", "ab") as err:
+            try:
                 self.proc = subprocess.Popen(args, env=env, stdout=out, stderr=err,
                                              creationflags=NO_WINDOW if os.name == "nt" else 0)
-            else:
-                raise RuntimeError("启动数据桥失败（%s）。程序文件可能被移动或删除，请重新打开程序。" % e)
+            except OSError as e:
+                if FROZEN and args[0] != sys.executable and Path(sys.executable).exists():
+                    # 缓存副本启动失败时退回原 exe 路径
+                    args[0] = sys.executable
+                    self.proc = subprocess.Popen(args, env=env, stdout=out, stderr=err,
+                                                 creationflags=NO_WINDOW if os.name == "nt" else 0)
+                else:
+                    raise RuntimeError("启动数据桥失败（%s）。程序文件可能被移动或删除，请重新打开程序。" % e)
         t0 = time.time()
         while time.time() - t0 < 25:
             if self.proc.poll() is not None:
                 raise RuntimeError("mitmdump 启动失败，详见 %s" % (DATA_DIR / "mitm.err.log"))
-            if self._port_open():
+            if self._port_open(self.proxy_port):
                 break
             time.sleep(0.3)
         else:
@@ -741,7 +936,10 @@ class Bridge:
         t0 = time.time()
         while time.time() - t0 < 10 and not (CONF_DIR / "mitmproxy-ca-cert.cer").exists():
             time.sleep(0.3)
-        self.log("代理桥已启动 (127.0.0.1:%d)" % PROXY_PORT)
+        c = cfg_load()
+        c["last_proxy_port"] = self.proxy_port
+        cfg_save(c)
+        self.log("代理桥已启动 (127.0.0.1:%d，仅本机回环 + 域名白名单解密)" % self.proxy_port)
 
     # ---- CA cert ----
     def _ca_thumb(self):
@@ -772,14 +970,16 @@ class Bridge:
                 "AutoConfigURL": _reg_query("AutoConfigURL", None),
             }
             cfg_save(c)
+        # 若用户原本开了 PAC 自动代理脚本，临时移除以免覆盖 ProxyServer（退出时按快照还原）
+        _reg_delete("AutoConfigURL")
         _reg_set("ProxyEnable", winreg.REG_DWORD, 1)
-        _reg_set("ProxyServer", winreg.REG_SZ, "127.0.0.1:%d" % PROXY_PORT)
+        _reg_set("ProxyServer", winreg.REG_SZ, "127.0.0.1:%d" % self.proxy_port)
         _reg_set("ProxyOverride", winreg.REG_SZ,
                  "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;"
                  "172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;"
                  "172.30.*;172.31.*;192.168.*;<local>")
         _wininet_refresh()
-        self.log("系统代理已指向 127.0.0.1:%d（退出/断开时自动还原）" % PROXY_PORT)
+        self.log("系统代理已指向 127.0.0.1:%d（退出/断开时自动还原）" % self.proxy_port)
 
     def restore_proxy(self):
         c = cfg_load()
@@ -806,6 +1006,8 @@ class Bridge:
         while time.time() - t0 < timeout:
             if stop_flag is not None and stop_flag():
                 return False
+            if self.proc is not None and self.proc.poll() is not None:
+                return False
             try:
                 if seen.exists() and seen.stat().st_mtime > since:
                     return True
@@ -815,7 +1017,19 @@ class Bridge:
         return False
 
     # ---- in-page batch call ----
-    def batch(self, items, timeout=90):
+    def _clear_cmd_if(self, rid):
+        cmd_file = RUNTIME_DIR / "cmd.json"
+        try:
+            if cmd_file.exists():
+                cur = json.loads(cmd_file.read_text(encoding="utf-8") or "null")
+                if isinstance(cur, dict) and cur.get("id") == rid:
+                    tmp = RUNTIME_DIR / "cmd.json.tmp"
+                    tmp.write_text("null", encoding="utf-8")
+                    os.replace(tmp, cmd_file)
+        except Exception:
+            pass
+
+    def batch(self, items, timeout=90, stop_flag=None):
         rid = uuid.uuid4().hex[:10]
         cmd = {"id": rid, "type": "batch", "items": items}
         tmp = RUNTIME_DIR / "cmd.json.tmp"
@@ -823,33 +1037,40 @@ class Bridge:
         os.replace(tmp, RUNTIME_DIR / "cmd.json")
         sink = RUNTIME_DIR / "sink.jsonl"
         t0 = time.time()
-        while time.time() - t0 < timeout:
-            try:
-                if sink.exists():
-                    with open(sink, "rb") as f:
-                        f.seek(self._sink_pos)
-                        data = f.read()
-                    if data:
-                        self._sink_pos += len(data)
-                        self._sink_buf += data
-                        while b"\n" in self._sink_buf:
-                            line, self._sink_buf = self._sink_buf.split(b"\n", 1)
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                o = json.loads(line)
-                            except Exception:
-                                continue
-                            if o.get("id") == rid:
-                                return o
-            except Exception:
-                pass
-            time.sleep(0.2)
-        return None
+        try:
+            while time.time() - t0 < timeout:
+                if stop_flag is not None and stop_flag():
+                    return None
+                if self.proc is not None and self.proc.poll() is not None:
+                    return None
+                try:
+                    if sink.exists():
+                        with open(sink, "rb") as f:
+                            f.seek(self._sink_pos)
+                            data = f.read()
+                        if data:
+                            self._sink_pos += len(data)
+                            self._sink_buf += data
+                            while b"\n" in self._sink_buf:
+                                line, self._sink_buf = self._sink_buf.split(b"\n", 1)
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                try:
+                                    o = json.loads(line)
+                                except Exception:
+                                    continue
+                                if o.get("id") == rid:
+                                    return o
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            return None
+        finally:
+            self._clear_cmd_if(rid)
 
-    def call(self, url, body, timeout=30):
-        r = self.batch([{"url": url, "body": body}], timeout=timeout)
+    def call(self, url, body, timeout=30, stop_flag=None):
+        r = self.batch([{"url": url, "body": body}], timeout=timeout, stop_flag=stop_flag)
         if not r or not r.get("results"):
             return None
         try:
@@ -860,11 +1081,7 @@ class Bridge:
     # ---- 本局英雄：从各玩家近期对局里找出「这一局」 ----
     @staticmethod
     def _battle_key(b, pregame_local, end_local=""):
-        """给一条近期战绩生成「是否属于本局」的标识：同局所有玩家的 dtEventTime 完全相同。
-
-        除了不能早于本局选人开始，若日志里已经记录了本局结束时间（INGAME -> MENUS），
-        还必须不晚于结束时间 + 10 分钟容差；否则会把之后又打的下一局当成这一局。
-        """
+        """给一条近期战绩生成「是否属于本局」的标识（matchId 不可用时的时间窗兜底）。"""
         t = (b.get("dtEventTime") or "").strip()
         done = b.get("isCompleted")
         live = done is False or done == 0 or str(done).lower() in ("0", "false")
@@ -880,10 +1097,6 @@ class Bridge:
                 end_dt = datetime.strptime(end_local[:19], "%Y-%m-%d %H:%M:%S")
                 if t_dt > end_dt + timedelta(minutes=10):
                     return ""  # 晚于本局结束 -> 是之后打的下一局
-                if end_dt >= t_dt:
-                    # 已结束的对局：结束时间应不早于选人开始
-                    if pregame_local and end_dt < datetime.strptime(pregame_local[:19], "%Y-%m-%d %H:%M:%S"):
-                        return ""
             except Exception:
                 pass
         return t
@@ -900,56 +1113,78 @@ class Bridge:
                     cnt[key] = cnt.get(key, 0) + 1
         if not cnt:
             return None
-        # 同一批人可能连续打了好几局且 dtEventTime 都晚于选人时间；真正属于本局的是
-        # 时间上最接近选人开始的那一局（最早出现的合格时间点），而不是人数最多的那一局。
         keys = [k for k, c in cnt.items() if c >= 3]  # 至少 3 名玩家都有这局才认定为「本局」
         if not keys:
             return None
         return min(keys, key=lambda k: (0 if k == "__live__" else 1, k))
 
+    def _get_season(self, stop_flag=None):
+        now = time.time()
+        if self._season_cache and now - self._season_cache[0] < 6 * 3600 and self._season_cache[1]:
+            return self._season_cache[1], self._season_cache[2]
+        base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}, stop_flag=stop_flag) or {}
+        if not base.get("current_chapter_id") and not (stop_flag and stop_flag()):
+            time.sleep(0.25)
+            base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}, stop_flag=stop_flag) or base
+        sid = base.get("current_chapter_id") or ""
+        season_name = ""
+        for s in base.get("seasons", []):
+            if s.get("current") == 1:
+                season_name = s.get("name", "")
+        if sid:
+            self._season_cache = (now, sid, season_name)
+        else:
+            season_name = ""
+        return sid, season_name
+
     # ---- high level query ----
-    def query_all(self, subjects, progress=None, log_info=None):
+    def query_all(self, subjects, progress=None, log_info=None, stop_flag=None):
         def pr(m):
             if progress:
                 progress(m)
         linfo = log_info or {}
         pregame_local = linfo.get("pregame_local") or ""
         end_local = linfo.get("end_local") or ""
+        log_match_id = _norm_id(linfo.get("match_id") or "")
         hints = linfo.get("by_subject") or {}
         spawn_map = linfo.get("spawn_by_name") or {}
 
-        # 基础信息（失败时快速重试一次，避免偶发空响应导致整轮空白）
-        base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}) or {}
-        if not base.get("current_chapter_id"):
-            time.sleep(0.25)
-            base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}) or base
-        sid = base.get("current_chapter_id")
-        season_name = ""
-        for s in base.get("seasons", []):
-            if s.get("current") == 1:
-                season_name = s.get("name", "")
-        if not sid:
-            season_name = ""
-        me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}) or {}
-        if not ((me.get("role_info") or {}).get("subject")):
-            time.sleep(0.25)
-            me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}) or me
-        my_subject = (me.get("role_info") or {}).get("subject", "") or (linfo.get("self_subject") or "")
-        # 选人阶段边界之后的名单不含“自己”（自己的 subject 只在登录时写过），补在最前面
+        # 基础信息（缓存当前幕，减少每次刷新的串行等待）
+        sid, season_name = self._get_season(stop_flag=stop_flag)
+        if stop_flag and stop_flag():
+            raise RuntimeError("已取消查询")
+
+        # 优先取游戏日志里的 self_subject，避免 WeGame 与游戏客户端登录不同账号时串成 11 人
+        my_subject = (linfo.get("self_subject") or "").strip().lower()
+        if not my_subject:
+            now = time.time()
+            if self._me_cache and now - self._me_cache[0] < 600:
+                my_subject = (self._me_cache[1].get("subject") or "").strip().lower()
+            else:
+                me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}, stop_flag=stop_flag) or {}
+                if not ((me.get("role_info") or {}).get("subject")) and not (stop_flag and stop_flag()):
+                    time.sleep(0.25)
+                    me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}, stop_flag=stop_flag) or me
+                ri = me.get("role_info") or {}
+                if ri.get("subject"):
+                    self._me_cache = (now, ri)
+                    my_subject = str(ri["subject"]).strip().lower()
+
+        # 选人阶段边界之后的名单不含“自己”，补在最前面
         uniq = []
         for x in subjects:
-            if x and x not in uniq:
-                uniq.append(x)
+            xl = str(x or "").strip().lower()
+            if xl and xl not in uniq:
+                uniq.append(xl)
         subjects = uniq
         if my_subject and my_subject not in subjects:
             subjects = [my_subject] + subjects
 
-        # 游戏客户端自己的选人/对局接口抓包（match_live.json）：最准的本局英雄/分队来源。
-        # 只在抓包时间晚于本局选人开始、且至少命中当前名单里 1 人时使用。
-        live_raw = load_live_match(pregame_local, linfo.get("pregame_epoch") or 0.0)
-        live_team_override = {}
+        # 游戏客户端自己的选人/对局接口抓包（match_live.json）：最准的本局英雄/分队/名单来源。
+        live_raw = load_live_match(pregame_local, linfo.get("pregame_epoch") or 0.0, match_id=linfo.get("match_id") or "")
+        live_team_of = {}
         self_team_id = ""
-        if live_raw and any(s in live_raw for s in subjects):
+        if live_raw and (log_match_id or any(s in live_raw for s in subjects)):
             self_team_id = (live_raw.get(my_subject) or {}).get("team") or ""
 
             def _live_team(s):
@@ -963,27 +1198,33 @@ class Bridge:
                     return 0 if t == self_team_id else 1
                 return None
 
-            # 抓包里有、日志名单里漏掉的玩家（例如连续撞车没打 Subject 警告的对手）补进名单
             for s in live_raw:
-                if s in subjects:
-                    continue
                 lt = _live_team(s)
-                if lt is not None and len(subjects) < 10:
+                if lt is not None:
+                    live_team_of[s] = lt
+
+            # core-game 抓包拿全双方（>=8 人）时，剔除日志里可能误补的旧组队好友，并用抓包补齐缺漏玩家
+            if len(live_raw) >= 8:
+                party_set = set(str(x).lower() for x in (linfo.get("party") or []))
+                subjects = [s for s in subjects if (s in live_raw or s not in party_set)]
+            for s in live_raw:
+                if s not in subjects and len(subjects) < 10 and s in live_team_of:
                     subjects.append(s)
-                    live_team_override[s] = lt
         else:
             live_raw = {}
         pr("当前幕: %s (%s)" % (season_name or "?", sid))
 
+        # 每人 3 个接口（GetBattleReport 已包含 damageAvg=回合均伤，省去冗余的 GetRadarInfo，少 25% 请求）
+        PER = 3
         items = []
         for s in subjects:
             items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
             items.append({"url": URL_VAL + "GetBattleReport",
                           "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
-            items.append({"url": URL_CAR + "GetRadarInfo",
-                          "body": {"target_subject": s, "sid": sid, "queue_id": "255", "from_src": SRC}})
             items.append({"url": URL_VAL + "GetRecentBattles", "body": {"from_src": SRC, "subject": s}})
-        r = self.batch(items, timeout=45)
+        r = self.batch(items, timeout=45, stop_flag=stop_flag)
+        if stop_flag and stop_flag():
+            raise RuntimeError("已取消查询")
         if not r or not r.get("results"):
             raise RuntimeError("WeGame 页面没有响应（连接可能已超时，请刷新 WeGame 页面后重试）")
         res = list(r["results"])
@@ -1006,8 +1247,8 @@ class Bridge:
             return bool(jj.get("role_info"))
 
         # 某个玩家资料请求没成功（网络抖动/偶发限流）→ 只把这几个人重试一次
-        bad = [k for k in range(len(subjects)) if not _role_ok(4 * k)]
-        if bad:
+        bad = [k for k in range(len(subjects)) if not _role_ok(PER * k)]
+        if bad and not (stop_flag and stop_flag()):
             if len(bad) == len(subjects):
                 time.sleep(0.4)
             retry_items = []
@@ -1016,19 +1257,17 @@ class Bridge:
                 retry_items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
                 retry_items.append({"url": URL_VAL + "GetBattleReport",
                                     "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
-                retry_items.append({"url": URL_CAR + "GetRadarInfo",
-                                    "body": {"target_subject": s, "sid": sid, "queue_id": "255", "from_src": SRC}})
                 retry_items.append({"url": URL_VAL + "GetRecentBattles",
                                     "body": {"from_src": SRC, "subject": s}})
             try:
-                r2 = self.batch(retry_items, timeout=30)
+                r2 = self.batch(retry_items, timeout=30, stop_flag=stop_flag)
             except Exception:
                 r2 = None
             if r2 and r2.get("results"):
                 rr2 = r2["results"]
                 for bi, k in enumerate(bad):
-                    for j in range(4):
-                        ridx = 4 * bi + j
+                    for j in range(PER):
+                        ridx = PER * bi + j
                         if ridx >= len(rr2):
                             continue
                         row2 = rr2[ridx] or {}
@@ -1036,7 +1275,7 @@ class Bridge:
                             continue
                         if str(row2.get("status") or "") not in ("", "200"):
                             continue
-                        res[4 * k + j] = row2
+                        res[PER * k + j] = row2
 
         def jget(i):
             try:
@@ -1047,18 +1286,17 @@ class Bridge:
         players = []
         raw_battles = []
         uuid2name = dict(AGENT_NAMES)
-        # 日志给出的分队（0=我方，1=对手）；组队好友/人数不足一队时不能按位置硬切前 5 个
+        # 分队优先级：官方抓包 live_team_of > 日志时间分批 team_of > 位置兜底
         team_map = {}
         for kk, vv in (linfo.get("team_of") or {}).items():
             team_map[str(kk).lower()] = vv
-        for kk, vv in live_team_override.items():
-            team_map.setdefault(kk, vv)
+        for kk, vv in live_team_of.items():
+            team_map[kk] = vv
         named = 0
         for k, s in enumerate(subjects):
-            role = (jget(4 * k).get("role_info") or {})
-            rep = (jget(4 * k + 1).get("season") or {})
-            radar = jget(4 * k + 2)
-            recent = jget(4 * k + 3)
+            role = (jget(PER * k).get("role_info") or {})
+            rep = (jget(PER * k + 1).get("season") or {})
+            recent = jget(PER * k + 2)
             if role.get("name"):
                 named += 1
             st = rep.get("stats") or {}
@@ -1079,7 +1317,7 @@ class Bridge:
             battles = []
             for b in raw[:10]:
                 battles.append({
-                    "time": b.get("dtEventTime", ""), "map": (b.get("mapId") or "").split("/")[-1],
+                    "time": b.get("dtEventTime", ""), "map": map_label(b.get("mapId") or ""),
                     "k": b.get("statsKills"), "d": b.get("statsDeaths"), "a": b.get("statsAssists"),
                     "score": b.get("statsScore"), "rounds": b.get("roundsPlayed"),
                     "won": b.get("wonMatch"), "tier": b.get("competitiveTier"),
@@ -1087,15 +1325,13 @@ class Bridge:
                 })
             team = team_map.get(s)
             if team is None:
-                lv = live_raw.get(s) or {}
-                if lv.get("ally") is True:
-                    team = 0
-                elif lv.get("ally") is False:
-                    team = 1
-                elif lv.get("team") and self_team_id:
-                    team = 0 if lv.get("team") == self_team_id else 1
-            if team is None:
                 team = 0 if k < 5 else 1
+            kills = int(st.get("statsKills") or 0)
+            deaths = int(st.get("statsDeaths") or 0)
+            assists = int(st.get("statsAssists") or 0)
+            kda_val = float(st.get("statsKda") or 0)
+            kd_val = (kills / deaths) if deaths > 0 else (float(kills) if kills > 0 else kda_val)
+            winnum = st.get("winnum")
             players.append({
                 "subject": s, "self": s == my_subject,
                 "name": role.get("name") or "未知玩家#?",
@@ -1103,13 +1339,13 @@ class Bridge:
                 "tier": ov.get("itier_rank") or 0, "tier_label": rank_label(ov.get("itier_rank") or 0),
                 "max_tier": ov.get("max_itier_rank") or 0,
                 "max_tier_label": rank_label(ov.get("max_itier_rank") or 0),
-                "games": st.get("gamenum") or 0, "winrate": st.get("winrate") or 0,
-                "kd": st.get("statsKda") or 0, "acs": st.get("scoreAvg") or 0,
+                "games": st.get("gamenum") or 0, "winnum": winnum,
+                "winrate": st.get("winrate") or 0,
+                "kd": kd_val, "kda": kda_val,
+                "acs": st.get("scoreAvg") or 0,
                 "hs": ov.get("head_shot_rate") or 0,
-                "adr": radar.get("round_average_hurt") or 0,
-                "radar_kd": radar.get("kda") or 0,
-                "kills": st.get("statsKills") or 0, "deaths": st.get("statsDeaths") or 0,
-                "assists": st.get("statsAssists") or 0,
+                "adr": st.get("damageAvg") or 0,
+                "kills": kills, "deaths": deaths, "assists": assists,
                 "agents": agents, "recent": battles, "team": team,
             })
         if players and named == 0:
@@ -1122,28 +1358,33 @@ class Bridge:
                     b["agent_name"] = uuid2name.get(cid, "")
 
         # ---- 本局英雄 ----
-        # 1) 首选游戏客户端自己的选人/对局抓包（match_live.json），双方 10 人英雄都在里面；
-        # 2) 其次 WeGame 近期战绩：同局 10 人的结束时间 dtEventTime 完全一致，
-        #    在所有人的近期战绩里找人数最多的那个时间点，并且不能早于本局选人开始时间；
-        # 3) 查不到（对局还没结算完/有人之后又打了好几场）就退回日志里能确定的线索；
+        # 1) 首选游戏客户端自己的选人/对局抓包（match_live.json）；
+        # 2) 其次 WeGame 近期战绩：优先用日志中的本局 matchId 精确匹配；
+        #    仅当日志无 matchId 或战绩不含 matchId 字段时，才退回 dtEventTime 同场聚类；
+        # 3) 查不到（对局还没结算完/已被新场次挤出近期 2 场）就退回日志里能确定的线索；
         # 4) 都没有就留空，不拿「常用特工」冒充。
-        cur_key = self._pick_match_key(raw_battles, pregame_local, end_local)
+        any_has_mid = any(bool(_norm_id(b.get("matchId") or "")) for bs in raw_battles for b in bs)
+        use_exact_mid = bool(log_match_id and any_has_mid)
+        cur_key = None if use_exact_mid else self._pick_match_key(raw_battles, pregame_local, end_local)
         cands = []
         for k, p in enumerate(players):
             m = None
-            if cur_key is not None:
-                for b in raw_battles[k]:
-                    if self._battle_key(b, pregame_local, end_local) != cur_key:
+            for b in raw_battles[k]:
+                if use_exact_mid:
+                    if _norm_id(b.get("matchId") or "") != log_match_id:
                         continue
-                    cid = (b.get("characterId") or "").lower()
-                    an2 = uuid2name.get(cid, "")
-                    if an2:
-                        m = {"agent": an2, "k": b.get("statsKills"), "d": b.get("statsDeaths"),
-                             "a": b.get("statsAssists"), "won": 1 if b.get("wonMatch") else 0,
-                             "rounds": b.get("roundsPlayed"), "rounds_won": b.get("roundsWon"),
-                             "map": (b.get("mapId") or "").split("/")[-1],
-                             "time": b.get("dtEventTime") or ""}
-                    break
+                else:
+                    if cur_key is None or self._battle_key(b, pregame_local, end_local) != cur_key:
+                        continue
+                cid = (b.get("characterId") or "").lower()
+                an2 = uuid2name.get(cid, "")
+                if an2:
+                    m = {"agent": an2, "k": b.get("statsKills"), "d": b.get("statsDeaths"),
+                         "a": b.get("statsAssists"), "won": 1 if b.get("wonMatch") else 0,
+                         "rounds": b.get("roundsPlayed"), "rounds_won": b.get("roundsWon"),
+                         "map": map_label(b.get("mapId") or ""),
+                         "time": b.get("dtEventTime") or ""}
+                break
             an_live = (live_raw.get(p["subject"]) or {}).get("agent") or ""
             hint = hints.get(p["subject"]) or ""
             if not hint:
@@ -1154,9 +1395,8 @@ class Bridge:
                 self_log = linfo.get("self_agent") or ""
             cands.append({"m": m, "live": an_live, "log": hint, "self": self_log})
 
-        # 同一支队伍里英雄不可能重复（标准/极速模式都是双方各禁选一次）。按可靠程度
-        # 依次占用：自己锁定 > 游戏抓包 > WeGame 同场战绩 > 日志线索；后来者若和队友
-        # 撞了同一个英雄，宁可不显示也不显示错的（修复一队出现两个捷风）。
+        # 同一支队伍里英雄不可能重复。按可靠程度依次占用：自己锁定 > 游戏抓包 > WeGame 同场战绩 > 日志线索；
+        # 后来者若和队友撞了同一个英雄，宁可不显示也不显示错的。
         used = {}
 
         def _take(i, agent, src, meta=None):
@@ -1190,10 +1430,10 @@ class Bridge:
             p["agent_now"] = p.get("agent_now") or ""
             p["agent_src"] = p.get("agent_src") or ""
 
-        # 每个玩家的 team 由抓包/日志分队给出（好友+第一批 Subject 是队友，之后一批是对手）；
         # 蓝方在前、红方在后，队内自己排第一、其余按 ACS 降序
         players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
         return {"sid": sid, "season_name": season_name, "self_subject": my_subject,
+                "match_id": linfo.get("match_id") or "", "map_name": linfo.get("map_name") or "",
                 "fetched_at": time.time(), "players": players}
 
     # ---- stop ----
@@ -1201,7 +1441,7 @@ class Bridge:
         if self.proc is not None:
             try:
                 if os.name == "nt":
-                    # PyInstaller 单文件会再派生一个子进程，只 terminate 外层会留下占用 8080 的孤儿进程
+                    # PyInstaller 单文件会再派生一个子进程，只 terminate 外层会留下占用端口的孤儿进程
                     subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
                                    capture_output=True, creationflags=NO_WINDOW)
                     try:
@@ -1346,6 +1586,9 @@ button.ghost:hover:not(:disabled){background:rgba(15,23,42,.055);border-color:tr
   display:flex;align-items:center;gap:9px;box-shadow:0 1px 2px rgba(16,24,40,.03)}
 #banner::before{content:"";width:7px;height:7px;border-radius:50%;background:#e2a32c;flex:none;box-shadow:0 0 0 3px rgba(226,163,44,.18)}
 #banner b{color:#6a4400;font-weight:700}
+#banner.err{color:#991b1b;background:#fef2f2;border-color:#f6c9c9}
+#banner.err::before{background:#dc2626;box-shadow:0 0 0 3px rgba(220,38,38,.16)}
+#banner.err b{color:#7f1d1d}
 .gamebar{display:flex;align-items:center;gap:10px;margin:12px 22px 0;padding:6px 7px 6px 13px;background:var(--paper);border:1px solid var(--line);border-radius:13px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
 .gb-tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap}
 .gb-tag::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 3px rgba(255,70,85,.16)}
@@ -1434,7 +1677,6 @@ main{display:block;padding:14px 22px 24px}
 .dot.w{background:linear-gradient(180deg,#34d399,#16a34a)}
 .dot.l{background:linear-gradient(180deg,#fb8f8f,#e5484d)}
 .formnone{color:#b6bdc8;font-size:11px}
-.r-cp{display:flex;justify-content:center}
 .r-cp{display:flex;align-items:center;justify-content:flex-end;gap:2px}
 .copybtn{width:28px;height:28px;border-radius:8px;padding:0;background:transparent;border:1px solid transparent;box-shadow:none;color:#9aa5b4;
   display:inline-flex;align-items:center;justify-content:center;transition:background .15s,color .15s,border-color .15s,transform .08s}
@@ -1514,6 +1756,8 @@ main{display:block;padding:14px 22px 24px}
 .kda .bar{flex:1;min-width:60px;height:6px;border-radius:99px;display:flex;gap:2px}
 .kda .bar i{display:block;height:100%;border-radius:99px;min-width:4px}
 .kda .bar i.k{background:#5b93f5}.kda .bar i.d{background:#f27a7d}.kda .bar i.a{background:#f0b24a}
+.kda .kda-tag{font-size:11px;color:var(--ink3);white-space:nowrap;padding-left:8px;border-left:1px solid var(--line)}
+.kda .kda-tag b{font:700 13.5px var(--num);color:#1f2733;margin-left:4px;letter-spacing:.02em}
 
 .agsec,.recentsec{margin-top:13px;position:relative}
 .d-label{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;letter-spacing:.08em;color:#3b4657;margin-bottom:7px}
@@ -1611,36 +1855,42 @@ main{display:block;padding:14px 22px 24px}
 </main>
 <div id="toast"></div>
 <script>
-let curData=null, curFetched=0, selSubj=null, logsCount=-1;
+let curData=null, curFetched=0, selSubj=null, tableBound=false;
 const $=id=>document.getElementById(id);
 const ICOPY='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8.6" y="8.6" width="11.4" height="11.4" rx="2.6"/><path d="M15.4 8.6V6A2.4 2.4 0 0 0 13 3.6H6.4A2.4 2.4 0 0 0 4 6v6.6A2.4 2.4 0 0 0 6.4 15h2.2"/></svg>';
 const IBRIEF='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 3.2 5.6 13.4h5.1L10.2 20.8 18.4 10.3h-5.2l0-7.1z"/></svg>';
 const ICHECK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.6l4.5 4.5L19 7.4"/></svg>';
 const IFAIL='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5.8v8"/><circle cx="12" cy="18.2" r="1.15" fill="currentColor" stroke="none"/></svg>';
+const MAP_CN={ascent:'亚海悬城',bonsai:'霓虹町',canyon:'裂变峡谷',duality:'源工重镇',foxtrot:'微风岛屿',infinity:'幽邃地窟',jam:'莲华古城',juliett:'日落之城',pitt:'深海明珠',plummet:'天枢云阙',port:'森寒冬港',rook:'盐海矿镇',triad:'隐世修所',hurm_alley:'商街',hurm_bowl:'古城',hurm_helix:'渔市',hurm_hightide:'乱次元',hurm_yard:'小镇',abilitydraft:'异变轮战',skirmish_a:'斗牛 1',skirmish_b:'斗牛 2',skirmish_c:'斗牛 3',skirmish_d:'斗牛 4',skirmish_e:'斗牛 5',npev2:'基础训练',range:'靶场',rangev2:'靶场'};
+function mapCn(m){ const s=String(m||'').trim().split('/').pop(); return s?(MAP_CN[s.toLowerCase()]||s):'?'; }
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function pct(x){return (Number(x||0)*100).toFixed(1)+'%';}
 function f1(x){return Number(x||0).toFixed(1);}
 function f2(x){return Number(x||0).toFixed(2);}
 function short(t){return (t||'').slice(5,16);}
-function fmtRec(b){ let acs=''; if(b.score&&b.rounds){acs=' ACS '+Math.round(Number(b.score)/Math.max(1,Number(b.rounds)));} return `${short(b.time)} ${b.map||'?'} ${b.k}/${b.d}/${b.a}${acs} ${b.won?'胜':'负'}`; }
+function fmtRec(b){ let acs=''; if(b.score&&b.rounds){acs=' ACS '+Math.round(Number(b.score)/Math.max(1,Number(b.rounds)));} return `${short(b.time)} ${mapCn(b.map)} ${b.k}/${b.d}/${b.a}${acs} ${b.won?'胜':'负'}`; }
 function playerText(p){
   const L=[];
+  const kdaPart=p.kda!=null?` ｜ KDA ${f2(p.kda)}`:'';
+  const acsTxt=Number(p.acs||0)>0?f1(p.acs):'—';
+  const adrTxt=Number(p.adr||0)>0?f1(p.adr):'—';
   L.push(`${p.name}${p.self?'（自己）':''}`);
   L.push(`等级: ${p.level==null?'—':p.level} ｜ 当前段位: ${p.tier_label} ｜ 生涯最高: ${p.max_tier_label||'—'}`);
-  L.push(`本赛季: ${p.games} 场 ｜ 胜率 ${pct(p.winrate)} ｜ KD ${f2(p.kd)} ｜ ACS ${f1(p.acs)} ｜ 爆头率 ${pct(p.hs)} ｜ 回合均伤 ${f1(p.adr)} ｜ 击杀/死亡/助攻 ${p.kills}/${p.deaths}/${p.assists}`);
+  L.push(`本赛季: ${p.games} 场 ｜ 胜率 ${pct(p.winrate)} ｜ KD ${f2(p.kd)}${kdaPart} ｜ ACS ${acsTxt} ｜ 爆头率 ${pct(p.hs)} ｜ 回合均伤 ${adrTxt} ｜ 击杀/死亡/助攻 ${p.kills}/${p.deaths}/${p.assists}`);
   if(p.agent_now){
     let hn='本局英雄: '+p.agent_now;
-    if(p.match&&p.match.k!=null){ hn+='（本局 '+p.match.k+'/'+p.match.d+'/'+p.match.a+' '+(p.match.won?'胜':'负')+(p.match.map?' · '+p.match.map:'')+'）'; }
+    if(p.match&&p.match.k!=null){ hn+='（本局 '+p.match.k+'/'+p.match.d+'/'+p.match.a+' '+(p.match.won?'胜':'负')+(p.match.map?' · '+mapCn(p.match.map):'')+'）'; }
     L.push(hn);
   }
-  if(p.agents&&p.agents.length) L.push('常用特工: '+p.agents.map(a=>`${a.name}(${a.games}场 胜率${pct(a.win_rate)} KD ${f2(a.kda)} ACS ${f1(a.acs)})`).join(' ｜ '));
+  if(p.agents&&p.agents.length) L.push('常用特工: '+p.agents.map(a=>`${a.name}(${a.games}场 胜率${pct(a.win_rate)} KDA ${f2(a.kda)} ACS ${f1(a.acs)})`).join(' ｜ '));
   if(p.recent&&p.recent.length){ L.push(`最近对局(${p.recent.length}场):`); p.recent.slice(0,10).forEach(b=>L.push('  '+fmtRec(b))); }
   return L.join('\n');
 }
 // 简版一行：昵称 本局英雄 段位 KD 1.09 P59 ACS 274 2场2胜 296 级
 function playerBrief(p){
   const tier=String(p.tier_label||'—').replace(/1$/,'I').replace(/2$/,'II').replace(/3$/,'III');
-  const wr=Number(p.winrate||0), g=Number(p.games||0)||0, wins=Math.round(g*wr);
+  const wr=Number(p.winrate||0), g=Number(p.games||0)||0;
+  const wins=(p.winnum!=null&&p.winnum!=='')?Number(p.winnum):Math.round(g*wr);
   return [p.name, p.agent_now||'', tier, 'KD '+f2(p.kd), 'P'+Math.round(wr*100), 'ACS '+Math.round(Number(p.acs||0)),
           g+'场'+wins+'胜', (p.level==null?'—':p.level)+' 级'].filter(x=>x!=='').join(' ');
 }
@@ -1670,6 +1920,8 @@ function rowHtml(p){
   const lv=p.level==null?'—':p.level;
   const low=(p.level!=null&&p.level<=30);
   const kd=Number(p.kd||0), kdPct=Math.max(5,Math.min(100,kd/2.2*100));
+  const kdTip=p.kda!=null?`K/D ${f2(kd)} · KDA ${f2(p.kda)}`:`KD ${f2(kd)}`;
+  const acsNum=Number(p.acs||0), adrNum=Number(p.adr||0);
   const wr=Number(p.winrate||0);
   const dots=(p.recent||[]).slice(0,5).map(b=>`<i class="dot ${b.won?'w':'l'}" title="${esc(fmtRec(b))}"></i>`).join('')||'<span class="formnone">—</span>';
   const ag=(p.agents||[]).slice(0,3).map(a=>esc(a.name)).join(' · ');
@@ -1680,28 +1932,49 @@ function rowHtml(p){
       <div class="who"><span class="ava ${p.self?'self':''}">${esc(ava)}</span><span class="pname" title="${esc(p.name)}">${esc(p.name)}</span>${p.self?'<span class="tagself">自己</span>':''}</div>
       <div class="r-rank"><span class="rank rk-${tierKey(p.tier_label)}">${esc(p.tier_label)}</span></div>
       <div class="r-lv num ${low?'low':''}">${esc(lv)}</div>
-      <div class="r-kd ${kdClass(kd)}"><span class="v">${f2(kd)}</span><i class="bar"><b style="width:${kdPct.toFixed(0)}%"></b></i></div>
-      <div class="r-acs">${f1(p.acs)}</div>
+      <div class="r-kd ${kdClass(kd)}" title="${esc(kdTip)}"><span class="v">${f2(kd)}</span><i class="bar"><b style="width:${kdPct.toFixed(0)}%"></b></i></div>
+      <div class="r-acs">${acsNum>0?f1(acsNum):'—'}</div>
       <div class="r-wr"><span class="v ${wr>=0.5?'g':'r'}">${pct(wr)}</span><span class="s">${p.games} 场</span></div>
       <div class="r-form">${dots}</div>
       <div class="r-cp"><button class="copybtn brief" data-s="${esc(p.subject)}" data-k="brief" title="复制简版：昵称 本局英雄 段位 KD 胜率 ACS 场次/胜场 等级" aria-label="复制简版数据">${IBRIEF}</button><button class="copybtn" data-s="${esc(p.subject)}" data-k="full" title="复制 ${esc(p.name)} 的全部数据" aria-label="复制全部数据">${ICOPY}</button></div>
     </div>
-    <div class="r-sub">${hnow}<span>爆头率<b>${pct(p.hs)}</b></span><span>回合均伤<b>${f1(p.adr)}</b></span><span>击杀/死亡/助攻<b>${p.kills} / ${p.deaths} / ${p.assists}</b></span>${ag?`<span>常用特工<b>${ag}</b></span>`:''}</div>
+    <div class="r-sub">${hnow}<span>爆头率<b>${pct(p.hs)}</b></span><span>回合均伤<b>${adrNum>0?f1(adrNum):'—'}</b></span><span>击杀/死亡/助攻<b>${p.kills} / ${p.deaths} / ${p.assists}</b></span>${ag?`<span>常用特工<b>${ag}</b></span>`:''}</div>
   </div>`;
 }
 function renderTeam(tbId, avgKdId, avgAcsId, list){
   const tb=$(tbId);
   if(!list.length){ tb.innerHTML='<div class="r-empty">没有名单</div>'; $(avgKdId).textContent='—'; $(avgAcsId).textContent='—'; return; }
-  let sk=0, sa=0;
-  list.forEach(p=>{ sk+=Number(p.kd||0); sa+=Number(p.acs||0); });
-  $(avgKdId).textContent=f2(sk/list.length);
-  $(avgAcsId).textContent=String(Math.round(sa/list.length));
+  let sk=0, nk=0, sa=0, na=0;
+  list.forEach(p=>{
+    const g=Number(p.games||0), kd=Number(p.kd||0), acs=Number(p.acs||0);
+    if(g>0 || kd>0){ sk+=kd; nk++; }
+    if(acs>0){ sa+=acs; na++; }
+  });
+  $(avgKdId).textContent=nk?f2(sk/nk):'—';
+  $(avgAcsId).textContent=na?String(Math.round(sa/na)):'—';
   tb.innerHTML=list.map(rowHtml).join('');
 }
 function splitTeams(ps){
   const hasTeam=ps.some(p=>p.team===0||p.team===1);
   if(hasTeam) return [ps.filter(p=>(p.team|0)===0), ps.filter(p=>(p.team|0)===1)];
   return [ps.slice(0,5), ps.slice(5)];
+}
+function bindTablesOnce(){
+  if(tableBound) return;
+  tableBound=true;
+  document.querySelectorAll('.tbody').forEach(box=>{
+    box.onclick=(ev)=>{
+      const b=ev.target.closest('button.copybtn');
+      if(b){ ev.stopPropagation(); const p=(curData&&curData.players||[]).find(x=>x.subject===b.dataset.s); if(p) copyPlayer(p,b,b.dataset.k); return; }
+      const r=ev.target.closest('.row'); if(!r) return;
+      selectSubject(r.dataset.s);
+    };
+    box.onkeydown=(ev)=>{
+      if(ev.key!=='Enter'&&ev.key!==' ') return;
+      const r=ev.target.closest('.row'); if(!r) return;
+      ev.preventDefault(); selectSubject(r.dataset.s);
+    };
+  });
 }
 function drawTable(){
   const tbB=$('tbBlue'), tbR=$('tbRed');
@@ -1717,23 +1990,20 @@ function drawTable(){
   const [blue,red]=splitTeams(d.players);
   renderTeam('tbBlue','avgKdBlue','avgAcsBlue',blue);
   renderTeam('tbRed','avgKdRed','avgAcsRed',red);
-  document.querySelectorAll('.tbody').forEach(box=>{
-    box.onclick=(ev)=>{
-      const b=ev.target.closest('button.copybtn');
-      if(b){ ev.stopPropagation(); const p=curData.players.find(x=>x.subject===b.dataset.s); if(p) copyPlayer(p,b,b.dataset.k); return; }
-      const r=ev.target.closest('.row'); if(!r) return;
-      selectSubject(r.dataset.s);
-    };
-    box.onkeydown=(ev)=>{
-      if(ev.key!=='Enter'&&ev.key!==' ') return;
-      const r=ev.target.closest('.row'); if(!r) return;
-      ev.preventDefault(); selectSubject(r.dataset.s);
-    };
-  });
+  bindTablesOnce();
   drawDetail();
 }
 function selectSubject(s){
-  selSubj=s; drawTable();
+  if(selSubj===s){ drawDetail(); }
+  else{
+    selSubj=s;
+    document.querySelectorAll('.tbody .row').forEach(r=>{
+      const on=r.dataset.s===selSubj;
+      r.classList.toggle('sel', on);
+      r.setAttribute('aria-pressed', on?'true':'false');
+    });
+    drawDetail();
+  }
   const d=$('detail'); if(!d||d.classList.contains('empty')) return;
   const r=d.getBoundingClientRect();
   if(r.top>window.innerHeight-140 || r.top<60){
@@ -1754,8 +2024,8 @@ function drawDetail(){
   const side=sideOf(p);
   el.className='card detail side-'+side;
   const kk=Number(p.kills||0), dd=Number(p.deaths||0), aa=Number(p.assists||0);
-  const tot=kk+dd+aa||1;
   const kd=Number(p.kd||0), wr=Number(p.winrate||0);
+  const acsNum=Number(p.acs||0), adrNum=Number(p.adr||0);
   let h=`<div class="d-inner">`;
   h+=`<div class="d-head"><div><div class="d-eyebrow"><i></i>${side==='blue'?'蓝方':'红方'} · 选手档案</div>`+
      `<div class="d-name">${esc(p.name)}${p.self?'<span class="tagself">自己</span>':''}</div></div>`+
@@ -1770,7 +2040,7 @@ function drawDetail(){
           `<span class="nowtag ${m.won?'w':'l'}">${m.won?'胜':'负'}</span>`;
       const rd=Number(m.rounds||0), rw=Number(m.rounds_won||0);
       if(rd>0&&m.rounds_won!=null) mh+=`<span class="nowitem"><em>比分</em><b>${rw} : ${rd-rw}</b></span>`;
-      if(m.map) mh+=`<span class="nowitem"><em>地图</em><b>${esc(m.map)}</b></span>`;
+      if(m.map) mh+=`<span class="nowitem"><em>地图</em><b>${esc(mapCn(m.map))}</b></span>`;
     }
     h+=`<div class="nowbar"><span class="nowhero"><i>${esc(String(p.agent_now).charAt(0))}</i><em>本局英雄</em><b>${esc(p.agent_now)}</b></span>${mh}</div>`;
   }
@@ -1778,22 +2048,23 @@ function drawDetail(){
     + tile('场次',p.games,'',0)
     + tile('胜率',pct(wr),wr>=0.5?'g':'r',25)
     + tile('场均 KD',f2(kd),kdClass(kd),50)
-    + tile('场均 ACS',f1(p.acs),'',75)
+    + tile('场均 ACS',acsNum>0?f1(acsNum):'—','',75)
     + tile('爆头率',pct(p.hs),'',100)
-    + tile('回合均伤',f1(p.adr),'',125)
+    + tile('回合均伤',adrNum>0?f1(adrNum):'—','',125)
     + `</div>`;
+  const kdaTag=p.kda!=null?`<span class="kda-tag">KDA<b>${f2(p.kda)}</b></span>`:'';
   h+=`<div class="kda"><span class="lab">击杀 / 死亡 / 助攻</span>`+
      `<span class="nums"><span class="k">${kk}</span><em>/</em><span class="d">${dd}</span><em>/</em><span class="a">${aa}</span></span>`+
-     `<div class="bar"><i class="k" style="flex:${Math.max(kk,0.02)} 1 0"></i><i class="d" style="flex:${Math.max(dd,0.02)} 1 0"></i><i class="a" style="flex:${Math.max(aa,0.02)} 1 0"></i></div></div>`;
+     `<div class="bar"><i class="k" style="flex:${Math.max(kk,0.02)} 1 0"></i><i class="d" style="flex:${Math.max(dd,0.02)} 1 0"></i><i class="a" style="flex:${Math.max(aa,0.02)} 1 0"></i></div>${kdaTag}</div>`;
   if(p.agents&&p.agents.length){
     h+=`<div class="agsec"><div class="d-label">常用特工 · 生涯<span class="cnt">${p.agents.length} 个</span></div><div class="agents">`+
-       p.agents.map((a,i)=>`<div class="ag" style="animation-delay:${140+i*30}ms"><div class="agtop"><span class="ab">${esc(String(a.name||'?').charAt(0))}</span><b>${esc(a.name)}</b><span class="agm">${esc(a.games)} 场</span></div><div class="agstats"><span><i>胜率</i><b class="${Number(a.win_rate||0)>=0.5?'g':''}">${pct(a.win_rate)}</b></span><span><i>KD</i><b>${f2(a.kda)}</b></span><span><i>ACS</i><b>${f1(a.acs)}</b></span></div></div>`).join('')+
+       p.agents.map((a,i)=>`<div class="ag" style="animation-delay:${140+i*30}ms"><div class="agtop"><span class="ab">${esc(String(a.name||'?').charAt(0))}</span><b>${esc(a.name)}</b><span class="agm">${esc(a.games)} 场</span></div><div class="agstats"><span><i>胜率</i><b class="${Number(a.win_rate||0)>=0.5?'g':''}">${pct(a.win_rate)}</b></span><span><i>KDA</i><b>${f2(a.kda)}</b></span><span><i>ACS</i><b>${f1(a.acs)}</b></span></div></div>`).join('')+
        `</div></div>`;
   }
   if(p.recent&&p.recent.length){
     h+=`<div class="recentsec"><div class="d-label">最近对局<span class="cnt">${p.recent.length} 场</span></div><div class="mlist">`+p.recent.slice(0,10).map(b=>{
       let acs=''; if(b.score&&b.rounds){acs='ACS '+Math.round(Number(b.score)/Math.max(1,Number(b.rounds)));}
-      return `<div class="mrow"><span class="mres ${b.won?'w':'l'}">${b.won?'胜':'负'}</span><span class="m-map">${esc(b.map||'?')}${b.agent_name?`<em>${esc(b.agent_name)}</em>`:''}</span><span class="m-time">${esc(short(b.time))}</span><span class="m-kda">${b.k}/${b.d}/${b.a}</span><span class="m-acs">${acs}</span></div>`;
+      return `<div class="mrow"><span class="mres ${b.won?'w':'l'}">${b.won?'胜':'负'}</span><span class="m-map">${esc(mapCn(b.map))}${b.agent_name?`<em>${esc(b.agent_name)}</em>`:''}</span><span class="m-time">${esc(short(b.time))}</span><span class="m-kda">${b.k}/${b.d}/${b.a}</span><span class="m-acs">${acs}</span></div>`;
     }).join('')+`</div></div>`;
   }
   h+=`</div>`;
@@ -1806,18 +2077,23 @@ $('btnStop').onclick=()=>post('/api/stop');
 $('btnPick').onclick=()=>post('/api/picklog');
 $('btnQuit').onclick=async()=>{ try{ await fetch('/api/quit',{method:'POST'}); }catch(e){} setTimeout(()=>{ try{ window.close(); }catch(e){} }, 200); };
 function applyState(s){
-  const pill=$('pill'); pill.textContent=s.status||'未连接';
+  const pill=$('pill'); pill.textContent=s.status||'未连接'; pill.title=s.error||s.status||'';
   pill.className='pill '+(s.state==='connected'?'ok':(s.state==='waiting'||s.state==='connecting'||s.state==='fetching'?'warn':(s.state==='error'?'err':'dim')));
   $('btnConnect').disabled=!!s.busy; $('btnRefresh').disabled=!!s.busy;
   $('btnConnect').className=s.connected?'':'primary';
   const b=$('banner');
-  if(s.state==='waiting'){ b.className=''; b.innerHTML='请切到 <b>WeGame → 无畏契约</b> 页面，点左上角的 <b>↻</b>（刷新）一次 —— 只需一次，之后会自动出表。'; }
-  else if(s.state==='connecting'){ b.className=''; b.innerHTML='正在启用本地数据桥（会临时设置系统代理与证书；点「断开并还原」或关闭窗口时自动还原）…'; }
+  if(s.state==='waiting'){ b.className=''; b.innerHTML='请切到 <b>WeGame → 无畏契约</b> 页面，点左上角的 <b>↻</b>（刷新）一次 —— 只需一次，之后会自动出表。（想实时抓全员本局英雄，建议先连接再启动游戏）'; }
+  else if(s.state==='connecting'){ b.className=''; b.innerHTML='正在启用本地数据桥（仅监听本机回环 + 域名白名单解密；断开或关闭窗口时自动还原）…'; }
   else if(s.state==='fetching'){ b.className=''; b.innerHTML='正在从 WeGame 查询本局玩家数据…'; }
+  else if(s.state==='error' && s.error){ b.className='err'; b.textContent=s.error; }
   else b.className='hidden';
   $('meta').textContent=s.info||'';
-  if(s.data && s.data.fetched_at!==curFetched){ curFetched=s.data.fetched_at; curData=s.data; if(!selSubj) selSubj=(s.data.players[0]||{}).subject; drawTable(); }
-  if(s.logs && s.logs.length!==logsCount){ logsCount=s.logs.length; const l=$('logs'); if(l){ l.innerHTML=s.logs.map(esc).join('<br>'); l.scrollTop=l.scrollHeight; } }
+  if(s.data && s.data.fetched_at!==curFetched){
+    curFetched=s.data.fetched_at; curData=s.data;
+    const ps=s.data.players||[];
+    if(!selSubj || !ps.some(p=>p.subject===selSubj)) selSubj=(ps[0]||{}).subject||null;
+    drawTable();
+  }
 }
 const hd=document.querySelector('header');
 const HOST=!!(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage);
@@ -1833,7 +2109,7 @@ if(HOST){
   });
 }
 addEventListener('scroll',()=>{ hd.classList.toggle('scrolled', window.scrollY>4); },{passive:true});
-async function poll(){ try{ const r=await fetch('/api/state'); applyState(await r.json()); }catch(e){} setTimeout(poll,1000); }
+async function poll(){ try{ const r=await fetch('/api/state?v='+encodeURIComponent(curFetched||0)); applyState(await r.json()); }catch(e){} setTimeout(poll,1000); }
 poll();
 </script>
 </body>
@@ -1877,13 +2153,51 @@ def _shell_dir():
     return None
 
 
-def kill_shell():
-    """关掉自带窗口宿主 VacShell.exe。"""
-    if os.name != "nt":
+_SINGLE_MUTEX = None
+
+
+def _acquire_single_instance():
+    """同数据目录单实例保护：防止双击两次互相覆盖代理快照或互杀进程。"""
+    global _SINGLE_MUTEX
+    if os.name != "nt" or "--demo" in sys.argv:
+        return True
+    try:
+        key = hashlib.sha1(str(DATA_DIR.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+        name = "Local\\ValorantCNLive_Inst_" + key
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.CreateMutexW(None, False, name)
+        err = ctypes.get_last_error()
+        if h and err == 183:  # ERROR_ALREADY_EXISTS
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+            try:
+                u32 = ctypes.windll.user32
+                hwnd = u32.FindWindowW(None, "同局全员战绩")
+                if hwnd:
+                    u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    u32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            return False
+        _SINGLE_MUTEX = h
+    except Exception:
+        pass
+    return True
+
+
+def kill_shell(proc=None):
+    """仅关闭当前实例拉起的自带窗口宿主进程，不误杀其他实例。"""
+    if proc is None:
         return
     try:
-        subprocess.run(["taskkill", "/IM", "VacShell.exe", "/F"],
-                       capture_output=True, creationflags=NO_WINDOW, timeout=8)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
     except Exception:
         pass
 
@@ -1908,6 +2222,7 @@ def launch_shell(url, width=998, height=628):
     try:
         proc = subprocess.Popen([str(sd / "VacShell.exe"), "--url", url,
                                  "--width", str(width), "--height", str(height),
+                                 "--ppid", str(os.getpid()),
                                  "--data", str(data)], cwd=str(sd))
     except Exception:
         return None
@@ -1927,7 +2242,11 @@ def launch_shell(url, width=998, height=628):
 
 def run_gui():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
     import webbrowser
+
+    if not _acquire_single_instance():
+        return
 
     # 启动第一步就把自身 exe 缓存到固定目录，之后再被移动/隔离也不影响数据桥启动
     try:
@@ -1941,31 +2260,45 @@ def run_gui():
             self.logs = deque(maxlen=400)
             self.state = "idle"
             self.status = "未连接"
+            self.error_msg = ""
             self.data = None
             self.connected = False
             self.busy = False
             self.stop_flag = False
+            self.gen = 0
             self.last_subs = []
             self.log_path = detect_log_path()
             self.last_poll = 0.0
             self.ui_was_seen = False
             self.httpd = None
+            self.shell_proc = None
             self.lock = threading.Lock()
+            self._bridge_lock = threading.Lock()
 
         def log(self, msg):
             self.logs.append(time.strftime("[%H:%M:%S] ") + msg)
 
-        def snapshot(self):
+        def snapshot(self, client_v=""):
             self.last_poll = time.time()
             self.ui_was_seen = True
             if self.data:
-                info = "%s · %d 人 · 更新 %s ｜ 日志：%s" % (
-                    self.data.get("season_name") or "—", len(self.data.get("players") or []),
+                m_part = (" · " + self.data["map_name"]) if self.data.get("map_name") else ""
+                info = "%s%s · %d 人 · 更新 %s ｜ 日志：%s" % (
+                    self.data.get("season_name") or "—", m_part, len(self.data.get("players") or []),
                     time.strftime("%H:%M:%S", time.localtime(self.data.get("fetched_at") or 0)), self.log_path)
+                fetched_at = self.data.get("fetched_at") or 0
             else:
                 info = "日志：%s ｜ 日志里最近一局名单：%d 人" % (self.log_path, len(self.last_subs))
-            return {"state": self.state, "status": self.status, "connected": self.connected,
-                    "busy": self.busy, "info": info, "data": self.data, "logs": list(self.logs)}
+                fetched_at = 0
+            same = bool(client_v and fetched_at and str(client_v) == str(fetched_at))
+            out = {"state": self.state, "status": self.status, "error": self.error_msg,
+                   "connected": self.connected, "busy": self.busy, "info": info,
+                   "fetched_at": fetched_at}
+            if same:
+                out["unchanged"] = True
+            else:
+                out["data"] = self.data
+            return out
 
         def boot(self):
             try:
@@ -1991,6 +2324,7 @@ def run_gui():
         def _poll_loop(self):
             last_sig = None
             last_live_sig = None
+            last_match_id = ""
             while True:
                 time.sleep(3)
                 try:
@@ -2005,14 +2339,18 @@ def run_gui():
                     if sig is not None and sig != last_sig:
                         last_sig = sig
                         try:
-                            subs = recent_subjects(self.log_path)
+                            linfo = log_match_info(self.log_path)
+                            subs = linfo.get("subjects") or []
+                            mid = linfo.get("match_id") or ""
+                            if mid:
+                                last_match_id = mid
                             if subs and subs != self.last_subs:
                                 self.log("检测到新的对局名单（%d 人），自动刷新…" % len(subs))
                                 refreshed = self.start_refresh()
                         except Exception:
                             pass
-                    # 游戏客户端选人/对局匹配抓包更新后（例如队友英雄刚锁定），如果当前表里
-                    # 还有人缺本局英雄，就自动再刷一次，不需要手动点刷新
+                    # 游戏客户端选人/对局匹配抓包更新后（例如队友英雄刚锁定或进入对局拿到全员），
+                    # 若当前表里缺人或缺英雄，就自动再刷一次
                     if not refreshed:
                         try:
                             stl = os.stat(LIVE_FILE)
@@ -2022,14 +2360,12 @@ def run_gui():
                         if lsig is not None and lsig != last_live_sig:
                             last_live_sig = lsig
                             try:
-                                live = load_live_match("", time.time() - 15 * 60)
+                                cur_mid = (self.data or {}).get("match_id") or last_match_id
+                                live = load_live_match("", time.time() - 15 * 60, match_id=cur_mid)
                                 cur = (self.data or {}).get("players") or []
                                 if live and cur:
                                     cur_subj = set(p.get("subject") for p in cur)
-                                    if any(s in cur_subj for s in live):
-                                        # 1) 抓包里出现了当前表里没有的本局玩家（例如日志漏掉的对手）；
-                                        # 2) 进入对局后（名单 >= 8 人）抓包补全/修正了某个人的英雄。
-                                        # 选人阶段队友逐个锁定英雄时不反复刷新，等对手名单出来统一刷一次。
+                                    if cur_mid or any(s in cur_subj for s in live):
                                         new_in_live = any(s not in cur_subj for s in live)
                                         need = bool(new_in_live)
                                         if not need and len(self.last_subs) >= 8:
@@ -2053,43 +2389,68 @@ def run_gui():
                 if self.busy:
                     return False
                 self.busy = True
+                self.stop_flag = False
+                self.gen += 1
+                gen = self.gen
+            self.error_msg = ""
             self.state = "connecting"
             self.status = "正在启用数据桥…"
-            threading.Thread(target=self._connect_job, daemon=True).start()
+            threading.Thread(target=self._connect_job, args=(gen,), daemon=True).start()
             return True
 
-        def _connect_job(self):
+        def _is_aborted(self, gen):
+            return self.stop_flag or self.gen != gen
+
+        def _connect_job(self, gen):
             try:
                 b = self.bridge
-                b.start_mitm()
-                b.install_ca()
-                since = time.time() - 2
-                b.set_proxy_on()
+                with self._bridge_lock:
+                    if self._is_aborted(gen):
+                        return
+                    b.start_mitm()
+                    if self._is_aborted(gen):
+                        b.stop()
+                        return
+                    b.install_ca()
+                    if self._is_aborted(gen):
+                        b.stop()
+                        return
+                    since = time.time() - 2
+                    b.set_proxy_on()
+                    if self._is_aborted(gen):
+                        b.stop()
+                        return
                 self.connected = False
                 self.state = "waiting"
                 self.status = "等待 WeGame 页面刷新…"
                 self.log("请切到 WeGame → 无畏契约 页面，点左上角 ↻ 刷新一次（只需一次）。")
-                ok = b.wait_agent(since, timeout=300, stop_flag=lambda: self.stop_flag)
+                ok = b.wait_agent(since, timeout=300, stop_flag=lambda: self._is_aborted(gen))
                 if not ok:
-                    if self.stop_flag:
-                        self.state = "idle"
-                        self.status = "已取消"
-                    else:
-                        self.state = "error"
-                        self.status = "等待超时：请在 WeGame 里点一次刷新，然后重新点①"
-                        self.log("等待超时：没等到 WeGame 页面里的桥接脚本。请点①重试。")
+                    if self._is_aborted(gen):
+                        return
+                    self.error_msg = "等待超时：未检测到 WeGame 页面刷新，请在 WeGame 无畏契约页点一次 ↻ 后重新点击「连接数据源」。"
+                    self.state = "error"
+                    self.status = "等待超时"
+                    self.log(self.error_msg)
+                    return
+                if self._is_aborted(gen):
                     return
                 self.connected = True
                 self.state = "connected"
                 self.status = "WeGame 已连接 ✓"
                 self.log("WeGame 页面已接入，开始读取本局名单并查询…")
-                self._fetch_sync()
+                self._fetch_sync(gen)
             except Exception as e:
+                if self._is_aborted(gen):
+                    return
+                self.error_msg = str(e)
                 self.state = "error"
-                self.status = "出错：%s" % e
+                self.status = "连接出错"
                 self.log("错误: %s" % e)
             finally:
-                self.busy = False
+                with self.lock:
+                    if self.gen == gen:
+                        self.busy = False
 
         def start_refresh(self):
             if not self.connected:
@@ -2098,27 +2459,38 @@ def run_gui():
                 if self.busy:
                     return False
                 self.busy = True
-            threading.Thread(target=self._refresh_job, daemon=True).start()
+                gen = self.gen
+            self.error_msg = ""
+            threading.Thread(target=self._refresh_job, args=(gen,), daemon=True).start()
             return True
 
-        def _refresh_job(self):
+        def _refresh_job(self, gen):
             try:
-                self._fetch_sync()
+                self._fetch_sync(gen)
             except Exception as e:
+                if self._is_aborted(gen):
+                    return
                 self.log("刷新出错: %s" % e)
-                self.state = "connected"
-                self.status = "刷新出错：%s" % e
+                self.error_msg = "刷新出错：%s" % e
+                self.state = "error"
+                self.status = "刷新出错"
             finally:
-                self.busy = False
+                with self.lock:
+                    if self.gen == gen:
+                        self.busy = False
 
-        def _fetch_sync(self):
+        def _fetch_sync(self, gen):
             linfo = log_match_info(self.log_path)
             subs = linfo["subjects"]
             if not subs:
                 self.log("日志里还没找到对局名单（Subject）。请先进入/打完一局。")
+                self.error_msg = ""
                 self.state = "connected"
                 self.status = "日志里没有对局名单"
                 return
+            if self._is_aborted(gen):
+                return
+            self.error_msg = ""
             self.state = "fetching"
             self.status = "正在查询 %d 名玩家…" % len(subs)
             self.log("最近一局名单 %d 人，开始查询…" % len(subs))
@@ -2129,13 +2501,16 @@ def run_gui():
                              "如果浏览器把助手页休眠了，刷新一下 WeGame 页面即可。")
             except Exception:
                 pass
-            data = self.bridge.query_all(subs, log_info=linfo)
+            data = self.bridge.query_all(subs, log_info=linfo, stop_flag=lambda: self._is_aborted(gen))
+            if self._is_aborted(gen):
+                return
             self.data = data
             self.last_subs = subs
             try:
                 RESULT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
             except Exception:
                 pass
+            self.error_msg = ""
             self.state = "connected"
             self.status = "已更新 ✓ %s" % time.strftime("%H:%M:%S")
             self.log("已更新 %d 名玩家数据。" % len(data["players"]))
@@ -2177,24 +2552,43 @@ def run_gui():
             threading.Thread(target=job, daemon=True).start()
 
         def request_stop(self):
-            self.stop_flag = True
+            with self.lock:
+                self.gen += 1
+                my_gen = self.gen
+                self.stop_flag = True
+                self.connected = False
+                self.busy = True
+            self.error_msg = ""
+            self.state = "connecting"
+            self.status = "正在断开并还原…"
+
             def job():
                 try:
-                    self.bridge.stop()
+                    with self._bridge_lock:
+                        self.bridge.stop()
                 except Exception as e:
                     self.log("停止出错: %s" % e)
                 finally:
-                    self.connected = False
-                    self.stop_flag = False
-                    self.state = "idle"
-                    self.status = "已断开 · 系统代理与证书已还原"
+                    with self.lock:
+                        if self.gen == my_gen:
+                            self.connected = False
+                            self.stop_flag = False
+                            self.busy = False
+                            self.error_msg = ""
+                            self.state = "idle"
+                            self.status = "已断开 · 系统代理与证书已还原"
                     self.log("已停止代理桥，系统代理与证书已还原。")
             threading.Thread(target=job, daemon=True).start()
 
         def shutdown(self):
+            with self.lock:
+                self.gen += 1
+                self.stop_flag = True
+
             def job():
                 try:
-                    self.bridge.stop()
+                    with self._bridge_lock:
+                        self.bridge.stop()
                 except Exception:
                     pass
                 try:
@@ -2202,7 +2596,7 @@ def run_gui():
                 except Exception:
                     pass
                 try:
-                    kill_shell()
+                    kill_shell(self.shell_proc)
                 except Exception:
                     pass
                 try:
@@ -2213,7 +2607,7 @@ def run_gui():
                     (DATA_DIR / "ui_port.txt").unlink()
                 except Exception:
                     pass
-                time.sleep(0.3)
+                time.sleep(0.25)
                 os._exit(0)
             threading.Thread(target=job, daemon=True).start()
 
@@ -2236,11 +2630,16 @@ def run_gui():
                 pass
 
         def do_GET(self):
-            path = self.path.split("?")[0]
+            parts = urlsplit(self.path)
+            path = parts.path
             if path in ("/", "/index.html"):
                 self._send(200, HTML, "text/html; charset=utf-8")
             elif path == "/api/state":
-                self._send(200, json.dumps(self.server.app.snapshot(), ensure_ascii=False))
+                qs = parse_qs(parts.query)
+                v = (qs.get("v") or [""])[0]
+                self._send(200, json.dumps(self.server.app.snapshot(v), ensure_ascii=False))
+            elif path == "/api/logs":
+                self._send(200, json.dumps({"logs": list(self.server.app.logs)}, ensure_ascii=False))
             else:
                 self._send(404, '{"ok":false}')
 
@@ -2276,15 +2675,6 @@ def run_gui():
     except Exception:
         pass
 
-    def idle_watch():
-        while True:
-            time.sleep(2)
-            if app.ui_was_seen and time.time() - app.last_poll > 15:
-                app.log("界面窗口已关闭，程序退出并还原系统。")
-                app.shutdown()
-                return
-    threading.Thread(target=idle_watch, daemon=True).start()
-
     edge = None
     for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
               r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
@@ -2292,7 +2682,8 @@ def run_gui():
             edge = p
             break
     try:
-        if launch_shell(url) is not None:
+        app.shell_proc = launch_shell(url)
+        if app.shell_proc is not None:
             pass  # 自带圆角窗口宿主
         elif edge and "--browser" not in sys.argv:
             profile = DATA_DIR / "edge_profile"
@@ -2305,6 +2696,22 @@ def run_gui():
             webbrowser.open(url)
     except Exception:
         webbrowser.open(url)
+
+    def idle_watch():
+        while True:
+            time.sleep(2)
+            # 自带窗口宿主直接监测子进程存活，避免窗口最小化时 Chromium 节流 JS 定时器导致误杀退出
+            if app.shell_proc is not None:
+                if app.shell_proc.poll() is not None:
+                    app.log("界面窗口已关闭，程序退出并还原系统。")
+                    app.shutdown()
+                    return
+            elif app.ui_was_seen and time.time() - app.last_poll > 180:
+                app.log("界面窗口长时间无响应，程序退出并还原系统。")
+                app.shutdown()
+                return
+    threading.Thread(target=idle_watch, daemon=True).start()
+
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:

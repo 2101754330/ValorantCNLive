@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     首次推送到 GitHub 的辅助脚本（需要本机已安装 Git for Windows）。
