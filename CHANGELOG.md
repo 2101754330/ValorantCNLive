@@ -2,6 +2,12 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## v1.0.5 — 2026-12-31
+
+### 修复
+
+- **修复 v1.0.4 在 WeGame 内嵌页不轮询导致「WeGame 页面没有响应」**：WeGame 无畏契约助手页运行在 `<iframe>` 中，移除 `AGENT_JS` 里误拦截 iframe 的 `window.top !== window.self` 判断（多标签页防重发已由服务端 `/__agent_cmd` 租约统一处理）；并在重载 `/__agent.js` 时立即清空派发租约，刷新 WeGame 页后可即时接管进行中的查询。
+
 ## v1.0.4 — 2026-12-31
 
 ### 修复

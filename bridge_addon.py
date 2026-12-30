@@ -39,7 +39,6 @@ _finished_set = set()
 
 AGENT_JS = r"""
 (function(){
-  try { if (window.top !== window.self) return; } catch(e) {}
   if (window.__vacnlAgent) return; window.__vacnlAgent = true;
   var done = {}, doneOrder = []; var fails = 0;
   var CONC = 8, REQ_TIMEOUT = 4000;
@@ -320,6 +319,8 @@ def request(flow: "http.HTTPFlow"):
         path = flow.request.path.split("?")[0]
         if _is_wegame_host(host):
             if path == "/__agent.js":
+                # 页面重载意味着旧页面已取消未完成请求，立即释放派发租约让新页面第一时间接手
+                _dispatched.clear()
                 flow.response = http.Response.make(200, AGENT_JS.encode("utf-8"),
                                                    {"content-type": "application/javascript; charset=utf-8",
                                                     "cache-control": "no-store"})
@@ -399,7 +400,7 @@ def response(flow: "http.HTTPFlow"):
             raw = flow.response.content or b""
             if b"__agent.js" not in raw:
                 html = raw.decode("utf-8", "replace")
-                inject = '<script src="/__agent.js?v=4"></script>'
+                inject = '<script src="/__agent.js?v=5"></script>'
                 if BODY_CLOSE_RE.search(html):
                     html = BODY_CLOSE_RE.sub(lambda m: inject + m.group(0), html, count=1)
                 else:
