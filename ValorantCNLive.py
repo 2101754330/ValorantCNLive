@@ -26,7 +26,7 @@ import time
 import uuid
 import winreg
 from collections import Counter, deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 APP_TITLE = "ValorantCNLive · 无畏契约国服 同局全员战绩"
@@ -45,6 +45,7 @@ MITMDUMP = VENV_DIR / "Scripts" / "mitmdump.exe"
 ADDON_FILE = (RES_DIR / "bridge_addon.py") if FROZEN else (APP_DIR / "bridge_addon.py")
 CONFIG_FILE = DATA_DIR / "config.json"
 RESULT_FILE = DATA_DIR / "last_result.json"
+LIVE_FILE = RUNTIME_DIR / "match_live.json"
 PROXY_PORT = 8080
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -59,6 +60,11 @@ URL_PXY = "/api/v1/wegame.pallas.game.ValProxy/"
 
 SUBJ_RE = re.compile(
     r"Subject had empty display name\.\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+# 连续两局撞到同一批对手时，已缓存过显示名的对手不会再打 Subject 警告，
+# 但进入 INGAME 时聊天/好友在线状态仍会按 Subject 打这两句日志；用来把漏掉的对手补回来。
+PRESENCE_RE = re.compile(
+    r"(?:No name found for incoming presence\s+|Notified to update friend `)"
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 # 进入选人阶段（PREGAME）的日志标记：之后的 Subject 都属于这一局（选人阶段就写全了）
 PREGAME_RE = re.compile(r"Loopstate changed from \w+ to PREGAME")
 LOG_TS_RE = re.compile(r"^\[(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})")
@@ -225,27 +231,44 @@ def _last_pregame_boundary(txt):
     return m, ls, le, _log_line_dt(txt[ls:le])
 
 
+def _read_log_text(log_path, tail_bytes=0):
+    """读取游戏日志；tail_bytes>0 时只读文件末尾一段（轮询用，避免每次扫描整份 5MB+ 日志）。"""
+    try:
+        p = Path(log_path)
+        if tail_bytes and p.stat().st_size > tail_bytes:
+            with open(p, "rb") as f:
+                f.seek(-int(tail_bytes), os.SEEK_END)
+                raw = f.read()
+            return raw.decode("utf-8", "ignore")
+        return p.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
 def recent_subjects(log_path, n=10):
     """当前这一局的 subject 名单（自己除外，由 query_all 补在最前面）。
 
     名单顺序：组队好友 + 本局队友 + 对手；自己的好友不在 Subject 日志里，
     由 log_match_info 从 MMR_FetchPlayer 查询日志里补回来。
     """
-    return (log_match_info(log_path, n).get("subjects") or [])[:n]
+    return (log_match_info(log_path, n, tail_bytes=2_000_000).get("subjects") or [])[:n]
 
 
-def log_match_info(log_path, n=10):
+def log_match_info(log_path, n=10, tail_bytes=0):
     """当前这一局名单 + 从日志里能直接看出的「本局英雄」线索。
 
     名单/分队的日志依据：
       * PREGAME 之后 0~10 秒内写入的 Subject 是队友，约 40~80 秒后写入的是对手；
+      * 连续撞到同一批对手时，已缓存过显示名的对手不会再打 Subject 警告，但聊天在线状态
+        仍会在进入对局时写下「No name found for incoming presence <Subject>」/
+        「Notified to update friend `<Subject>`'s presence」；把它们按首次出现时间并入名单；
       * 组队好友（本地社交里已认识）不会触发「Subject had empty display name」，
         只会在 MMR_FetchPlayer 的 /mmr/v1/players/<uid> 查询里和「自己」成批出现。
         好友的 Subject 会在选人前被查出来，补进队伍最前面。
 
     日志里英雄信息的三个来源（只有 WeGame 查不到本局战绩时才用）：
       1. 选人/开局后 DisplayNameManager 会给部分玩家把显示名刷成英雄名（如 GameName=捷风），
-         紧随在该玩家的 Subject 日志之后，按顺序归属到最近的 Subject（对手）；
+         紧随在该玩家的 Subject 日志之后，按顺序归属到最近的 Subject（对手/未显示真名的队友）；
       2. 队友的显示名先写成「玩家1/玩家2…」，随后被刷新成英雄名（有的直接就是英雄名），
          按占位名之后第 k 个刷新值还原该队友的英雄；
       3. 对局中的 "[ReconnectSpectate] Connection restored player=<显示名> ... spawned=<代号>_PC_C_xxx"，
@@ -254,12 +277,11 @@ def log_match_info(log_path, n=10):
     返回 dict：subjects / pregame_local / by_subject / spawn_by_name / self_subject / self_agent /
               early / late / party / team_of。
     """
-    info = {"subjects": [], "pregame_local": "", "by_subject": {}, "spawn_by_name": {},
-            "self_subject": "", "self_agent": "", "early": [], "late": [], "party": [],
-            "team_of": {}}
-    try:
-        txt = Path(log_path).read_text(encoding="utf-8", errors="ignore")
-    except Exception:
+    info = {"subjects": [], "pregame_local": "", "pregame_epoch": 0.0, "by_subject": {},
+            "spawn_by_name": {}, "self_subject": "", "self_agent": "", "early": [], "late": [],
+            "party": [], "team_of": {}}
+    txt = _read_log_text(log_path, tail_bytes)
+    if not txt:
         return info
 
     gm2 = None
@@ -272,6 +294,8 @@ def log_match_info(log_path, n=10):
     if t0raw is not None:
         try:
             info["pregame_local"] = (t0raw + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+            # 游戏日志时间戳是 UTC，直接转成 epoch 秒，不依赖运行机器的本地时区
+            info["pregame_epoch"] = t0raw.replace(tzinfo=timezone.utc).timestamp()
         except Exception:
             pass
     if m is not None:
@@ -301,12 +325,18 @@ def log_match_info(log_path, n=10):
             info["self_agent"] = CODENAME_CN.get(cm.group(1), "")
 
     # 逐行解析 DisplayNameManager 的 Subject / GameName 记录，以及 Connection restored 行
+    seg_lines = seg.splitlines()
+    ing_raw = None
+    for line in seg_lines:
+        if "Loopstate changed" in line and " to INGAME" in line:
+            ing_raw = _log_line_dt(line)
+            break
     first = {}      # subject -> (行号, 距 PREGAME 的秒数)
     paired = {}     # subject -> [紧跟在它 Subject 行后面的 GameName]
     loose = []      # [(行号, GameName)]：前面没有紧挨着新 Subject 的刷新记录
     pending = None
     spawn_by_name = {}
-    for i, line in enumerate(seg.splitlines()):
+    for i, line in enumerate(seg_lines):
         sm = SUBJ_RE.search(line)
         if sm:
             s = sm.group(1).lower()
@@ -315,6 +345,21 @@ def log_match_info(log_path, n=10):
                 off = (dt - t0raw).total_seconds() if (dt and t0raw) else 0.0
                 first[s] = (i, off)
             pending = s
+            continue
+        pm = PRESENCE_RE.search(line)
+        if pm:
+            s = pm.group(1).lower()
+            if s not in first and s != info["self_subject"]:
+                dt = _log_line_dt(line)
+                off = (dt - t0raw).total_seconds() if (dt and t0raw) else 0.0
+                # 只收「选人刚开始(<=10s，队友)」或「切入对局前后(-3s~+12s，双方)」的在线状态；
+                # 对局中零散的好友上线/下线日志不算本局名单，避免把无关玩家当对手。
+                ok_pres = off <= 10.0
+                if not ok_pres and ing_raw is not None and dt is not None:
+                    rel = (dt - ing_raw).total_seconds()
+                    ok_pres = (-3.0 <= rel <= 12.0)
+                if ok_pres:
+                    first[s] = (i, off)
             continue
         gm = GAMENAME_RE.search(line)
         if gm:
@@ -436,6 +481,52 @@ def log_match_info(log_path, n=10):
     info["by_subject"] = by_subject
     info["spawn_by_name"] = spawn_by_name
     return info
+
+
+def load_live_match(pregame_local="", pregame_epoch=0.0):
+    """读取 bridge_addon 抓到的本局选人/对局匹配数据（match_live.json）。
+
+    返回 {subject: {"agent": 中文英雄名, "team": "Blue"/"Red"/"", "ally": True/False/None}}
+    只接受不早于本局选人开始（pregame_epoch / pregame_local，提前 15 秒容差）的抓包；
+    没有选人时间时只认 4 小时内。
+    """
+    try:
+        obj = json.loads(LIVE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    try:
+        ts = float(obj.get("ts") or 0)
+    except Exception:
+        ts = 0.0
+    t0 = 0.0
+    try:
+        if pregame_epoch and float(pregame_epoch) > 0:
+            t0 = float(pregame_epoch)
+        elif pregame_local:
+            t0 = time.mktime(time.strptime(pregame_local, "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        t0 = 0.0
+    if t0 > 0:
+        if ts < t0 - 15:
+            return {}
+    elif ts < time.time() - 4 * 3600:
+        return {}
+    players = obj.get("players") or {}
+    if not isinstance(players, dict):
+        return {}
+    out = {}
+    for s, e in players.items():
+        if not isinstance(e, dict):
+            continue
+        cid = str(e.get("character_id") or "").strip().lower()
+        out[str(s).lower()] = {
+            "agent": AGENT_NAMES.get(cid, ""),
+            "team": str(e.get("team") or ""),
+            "ally": e.get("ally") if isinstance(e.get("ally"), bool) else None,
+        }
+    return out
 
 
 # --------------------------------------------------------------------------- registry helpers
@@ -785,7 +876,16 @@ class Bridge:
         def pr(m):
             if progress:
                 progress(m)
+        linfo = log_info or {}
+        pregame_local = linfo.get("pregame_local") or ""
+        hints = linfo.get("by_subject") or {}
+        spawn_map = linfo.get("spawn_by_name") or {}
+
+        # 基础信息（失败时快速重试一次，避免偶发空响应导致整轮空白）
         base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}) or {}
+        if not base.get("current_chapter_id"):
+            time.sleep(0.25)
+            base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}) or base
         sid = base.get("current_chapter_id")
         season_name = ""
         for s in base.get("seasons", []):
@@ -794,11 +894,48 @@ class Bridge:
         if not sid:
             season_name = ""
         me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}) or {}
-        my_subject = (me.get("role_info") or {}).get("subject", "")
+        if not ((me.get("role_info") or {}).get("subject")):
+            time.sleep(0.25)
+            me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}) or me
+        my_subject = (me.get("role_info") or {}).get("subject", "") or (linfo.get("self_subject") or "")
         # 选人阶段边界之后的名单不含“自己”（自己的 subject 只在登录时写过），补在最前面
-        subjects = [x for x in subjects if x]
+        uniq = []
+        for x in subjects:
+            if x and x not in uniq:
+                uniq.append(x)
+        subjects = uniq
         if my_subject and my_subject not in subjects:
             subjects = [my_subject] + subjects
+
+        # 游戏客户端自己的选人/对局接口抓包（match_live.json）：最准的本局英雄/分队来源。
+        # 只在抓包时间晚于本局选人开始、且至少命中当前名单里 1 人时使用。
+        live_raw = load_live_match(pregame_local, linfo.get("pregame_epoch") or 0.0)
+        live_team_override = {}
+        self_team_id = ""
+        if live_raw and any(s in live_raw for s in subjects):
+            self_team_id = (live_raw.get(my_subject) or {}).get("team") or ""
+
+            def _live_team(s):
+                e = live_raw.get(s) or {}
+                if e.get("ally") is True:
+                    return 0
+                if e.get("ally") is False:
+                    return 1
+                t = e.get("team") or ""
+                if t and self_team_id:
+                    return 0 if t == self_team_id else 1
+                return None
+
+            # 抓包里有、日志名单里漏掉的玩家（例如连续撞车没打 Subject 警告的对手）补进名单
+            for s in live_raw:
+                if s in subjects:
+                    continue
+                lt = _live_team(s)
+                if lt is not None and len(subjects) < 10:
+                    subjects.append(s)
+                    live_team_override[s] = lt
+        else:
+            live_raw = {}
         pr("当前幕: %s (%s)" % (season_name or "?", sid))
 
         items = []
@@ -809,10 +946,60 @@ class Bridge:
             items.append({"url": URL_CAR + "GetRadarInfo",
                           "body": {"target_subject": s, "sid": sid, "queue_id": "255", "from_src": SRC}})
             items.append({"url": URL_VAL + "GetRecentBattles", "body": {"from_src": SRC, "subject": s}})
-        r = self.batch(items, timeout=120)
+        r = self.batch(items, timeout=45)
         if not r or not r.get("results"):
-            raise RuntimeError("WeGame 页面没有响应（agent 可能已失效，请重新连接并刷新 WeGame 页面）")
-        res = r["results"]
+            raise RuntimeError("WeGame 页面没有响应（连接可能已超时，请刷新 WeGame 页面后重试）")
+        res = list(r["results"])
+        while len(res) < len(items):
+            res.append({})
+
+        def _role_ok(i):
+            row = res[i] if i < len(res) else {}
+            if not isinstance(row, dict) or row.get("ok") is False:
+                return False
+            if str(row.get("status") or "") not in ("", "200"):
+                return False
+            txt = row.get("text") or ""
+            if not txt:
+                return False
+            try:
+                jj = json.loads(txt)
+            except Exception:
+                return False
+            return bool(jj.get("role_info"))
+
+        # 某个玩家资料请求没成功（网络抖动/偶发限流）→ 只把这几个人重试一次
+        bad = [k for k in range(len(subjects)) if not _role_ok(4 * k)]
+        if bad:
+            if len(bad) == len(subjects):
+                time.sleep(0.4)
+            retry_items = []
+            for k in bad:
+                s = subjects[k]
+                retry_items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
+                retry_items.append({"url": URL_VAL + "GetBattleReport",
+                                    "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
+                retry_items.append({"url": URL_CAR + "GetRadarInfo",
+                                    "body": {"target_subject": s, "sid": sid, "queue_id": "255", "from_src": SRC}})
+                retry_items.append({"url": URL_VAL + "GetRecentBattles",
+                                    "body": {"from_src": SRC, "subject": s}})
+            try:
+                r2 = self.batch(retry_items, timeout=30)
+            except Exception:
+                r2 = None
+            if r2 and r2.get("results"):
+                rr2 = r2["results"]
+                for bi, k in enumerate(bad):
+                    for j in range(4):
+                        ridx = 4 * bi + j
+                        if ridx >= len(rr2):
+                            continue
+                        row2 = rr2[ridx] or {}
+                        if row2.get("ok") is False or not row2.get("text"):
+                            continue
+                        if str(row2.get("status") or "") not in ("", "200"):
+                            continue
+                        res[4 * k + j] = row2
 
         def jget(i):
             try:
@@ -825,13 +1012,18 @@ class Bridge:
         uuid2name = dict(AGENT_NAMES)
         # 日志给出的分队（0=我方，1=对手）；组队好友/人数不足一队时不能按位置硬切前 5 个
         team_map = {}
-        for kk, vv in ((log_info or {}).get("team_of") or {}).items():
+        for kk, vv in (linfo.get("team_of") or {}).items():
             team_map[str(kk).lower()] = vv
+        for kk, vv in live_team_override.items():
+            team_map.setdefault(kk, vv)
+        named = 0
         for k, s in enumerate(subjects):
             role = (jget(4 * k).get("role_info") or {})
             rep = (jget(4 * k + 1).get("season") or {})
             radar = jget(4 * k + 2)
             recent = jget(4 * k + 3)
+            if role.get("name"):
+                named += 1
             st = rep.get("stats") or {}
             ov = rep.get("overview") or {}
             char_stats = rep.get("characterStats") or []
@@ -858,6 +1050,14 @@ class Bridge:
                 })
             team = team_map.get(s)
             if team is None:
+                lv = live_raw.get(s) or {}
+                if lv.get("ally") is True:
+                    team = 0
+                elif lv.get("ally") is False:
+                    team = 1
+                elif lv.get("team") and self_team_id:
+                    team = 0 if lv.get("team") == self_team_id else 1
+            if team is None:
                 team = 0 if k < 5 else 1
             players.append({
                 "subject": s, "self": s == my_subject,
@@ -875,6 +1075,8 @@ class Bridge:
                 "assists": st.get("statsAssists") or 0,
                 "agents": agents, "recent": battles, "team": team,
             })
+        if players and named == 0:
+            raise RuntimeError("WeGame 接口没有返回玩家资料（登录可能已失效或请求过于频繁），请刷新 WeGame 页面后再试")
         # 近期对局里顺便补上英雄名（后续「本局英雄」和详情里都能用）
         for p in players:
             for b in p.get("recent") or []:
@@ -883,25 +1085,27 @@ class Bridge:
                     b["agent_name"] = uuid2name.get(cid, "")
 
         # ---- 本局英雄 ----
-        # 1) 首选 WeGame 近期战绩：同局 10 人的结束时间 dtEventTime 完全一致，
+        # 1) 首选游戏客户端自己的选人/对局抓包（match_live.json），双方 10 人英雄都在里面；
+        # 2) 其次 WeGame 近期战绩：同局 10 人的结束时间 dtEventTime 完全一致，
         #    在所有人的近期战绩里找人数最多的那个时间点，并且不能早于本局选人开始时间；
-        # 2) 查不到（对局还没结算完/有人之后又打了好几场）就退回日志里能确定的线索；
-        # 3) 都没有就留空，不拿「常用特工」冒充。
-        linfo = log_info or {}
-        pregame_local = linfo.get("pregame_local") or ""
-        hints = linfo.get("by_subject") or {}
-        spawn_map = linfo.get("spawn_by_name") or {}
+        # 3) 查不到（对局还没结算完/有人之后又打了好几场）就退回日志里能确定的线索；
+        # 4) 都没有就留空，不拿「常用特工」冒充。
         cur_key = self._pick_match_key(raw_battles, pregame_local)
         for k, p in enumerate(players):
+            an = (live_raw.get(p["subject"]) or {}).get("agent") or ""
+            if an:
+                p["agent_now"] = an
+                p["agent_src"] = "live"
+                continue
             m = None
             if cur_key is not None:
                 for b in raw_battles[k]:
                     if self._battle_key(b, pregame_local) != cur_key:
                         continue
                     cid = (b.get("characterId") or "").lower()
-                    an = uuid2name.get(cid, "")
-                    if an:
-                        m = {"agent": an, "k": b.get("statsKills"), "d": b.get("statsDeaths"),
+                    an2 = uuid2name.get(cid, "")
+                    if an2:
+                        m = {"agent": an2, "k": b.get("statsKills"), "d": b.get("statsDeaths"),
                              "a": b.get("statsAssists"), "won": 1 if b.get("wonMatch") else 0,
                              "rounds": b.get("roundsPlayed"), "rounds_won": b.get("roundsWon"),
                              "map": (b.get("mapId") or "").split("/")[-1],
@@ -921,7 +1125,7 @@ class Bridge:
             p["agent_now"] = an
             p["agent_src"] = "log" if an else ""
 
-        # 每个玩家的 team 由日志分队给出（好友+第一批 Subject 是队友，之后一批是对手）；
+        # 每个玩家的 team 由抓包/日志分队给出（好友+第一批 Subject 是队友，之后一批是对手）；
         # 蓝方在前、红方在后，队内自己排第一、其余按 ACS 降序
         players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
         return {"sid": sid, "season_name": season_name, "self_subject": my_subject,
@@ -931,8 +1135,17 @@ class Bridge:
     def stop(self):
         if self.proc is not None:
             try:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
+                if os.name == "nt":
+                    # PyInstaller 单文件会再派生一个子进程，只 terminate 外层会留下占用 8080 的孤儿进程
+                    subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                                   capture_output=True, creationflags=NO_WINDOW)
+                    try:
+                        self.proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                else:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=5)
             except Exception:
                 try:
                     self.proc.kill()
@@ -1711,14 +1924,60 @@ def run_gui():
             threading.Thread(target=self._poll_loop, daemon=True).start()
 
         def _poll_loop(self):
+            last_sig = None
+            last_live_sig = None
             while True:
                 time.sleep(3)
                 try:
-                    if self.connected and not self.busy:
-                        subs = recent_subjects(self.log_path)
-                        if subs and subs != self.last_subs:
-                            self.log("检测到新的对局名单（%d 人），自动刷新…" % len(subs))
-                            self.start_refresh()
+                    if not (self.connected and not self.busy):
+                        continue
+                    refreshed = False
+                    try:
+                        stt = os.stat(self.log_path)
+                        sig = (stt.st_mtime_ns, stt.st_size)
+                    except Exception:
+                        sig = None
+                    if sig is not None and sig != last_sig:
+                        last_sig = sig
+                        try:
+                            subs = recent_subjects(self.log_path)
+                            if subs and subs != self.last_subs:
+                                self.log("检测到新的对局名单（%d 人），自动刷新…" % len(subs))
+                                refreshed = self.start_refresh()
+                        except Exception:
+                            pass
+                    # 游戏客户端选人/对局匹配抓包更新后（例如队友英雄刚锁定），如果当前表里
+                    # 还有人缺本局英雄，就自动再刷一次，不需要手动点刷新
+                    if not refreshed:
+                        try:
+                            stl = os.stat(LIVE_FILE)
+                            lsig = (stl.st_mtime_ns, stl.st_size)
+                        except Exception:
+                            lsig = None
+                        if lsig is not None and lsig != last_live_sig:
+                            last_live_sig = lsig
+                            try:
+                                live = load_live_match("", time.time() - 15 * 60)
+                                cur = (self.data or {}).get("players") or []
+                                if live and cur:
+                                    cur_subj = set(p.get("subject") for p in cur)
+                                    if any(s in cur_subj for s in live):
+                                        # 1) 抓包里出现了当前表里没有的本局玩家（例如日志漏掉的对手）；
+                                        # 2) 进入对局后（名单 >= 8 人）抓包补全/修正了某个人的英雄。
+                                        # 选人阶段队友逐个锁定英雄时不反复刷新，等对手名单出来统一刷一次。
+                                        new_in_live = any(s not in cur_subj for s in live)
+                                        need = bool(new_in_live)
+                                        if not need and len(self.last_subs) >= 8:
+                                            for p in cur:
+                                                an = (live.get(p.get("subject")) or {}).get("agent") or ""
+                                                if an and (p.get("agent_now") or "") != an:
+                                                    need = True
+                                                    break
+                                        if need:
+                                            self.log("已拿到本局英雄数据，自动刷新…")
+                                            self.start_refresh()
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
@@ -1798,6 +2057,13 @@ def run_gui():
             self.state = "fetching"
             self.status = "正在查询 %d 名玩家…" % len(subs)
             self.log("最近一局名单 %d 人，开始查询…" % len(subs))
+            try:
+                seen = RUNTIME_DIR / "agent_seen.txt"
+                if (not seen.exists()) or time.time() - seen.stat().st_mtime > 20:
+                    self.log("提示：WeGame 页面已超过 20 秒没有响应，正在尝试等它自动恢复；"
+                             "如果浏览器把助手页休眠了，刷新一下 WeGame 页面即可。")
+            except Exception:
+                pass
             data = self.bridge.query_all(subs, log_info=linfo)
             self.data = data
             self.last_subs = subs
