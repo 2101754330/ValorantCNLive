@@ -29,9 +29,10 @@
 3. **调用的接口**：`ValProxy/GetSeasons`、`ValBattle/GetRoleInfo`、`ValBattle/GetBattleReport`、`ValCareerData/GetRadarInfo`、`ValBattle/GetRecentBattles`（全部只读）；某个玩家资料请求失败时会单独重试一次。
 4. **本局英雄**：
    - 首选数据桥对游戏客户端自身接口 `/pregame/v1/matches/<id>`、`/core-game/v1/matches/<id>` 的**只读抓包**：把响应里的玩家 `Subject` 与官方 `CharacterID`、`TeamID` 合并写入 `runtime\match_live.json`；`load_live_match()` 只接受不早于本局选人开始（提前 15 秒容差）的抓包，并按 `CharacterID` 映射成中文英雄名。队友、组队好友和对手都能覆盖；抓包更新后日志轮询线程会自动再刷新一次；
-   - 抓包不可用时，其次在 `GetRecentBattles` 里找「本局结束时间 dtEventTime 全员一致」的场次（`_pick_match_key` / `_battle_key` 聚类，至少 3 人共享且不早于 `pregame_local` 才认），取每人的英雄 ID 映射为中文名；
+   - 抓包不可用时，其次在 `GetRecentBattles` 里找「本局结束时间 dtEventTime 全员一致」的场次（`_pick_match_key` / `_battle_key` 聚类，至少 3 人共享，且必须落在选人开始 ～ 本局结束（`INGAME → MENUS`）+10 分钟之内，多个合格时间点取最早的一个，避免把之后打的下一局当成这一局），取每人的英雄 ID 映射为中文名；
    - 再退回日志线索 `log_match_info()`：敌方显示名直接是英雄名（按最近 subject 归属）、`Connection restored player=… spawned=<代号>_PC_C` 的代号映射、自己的锁定英雄；
-   - 仍无法确定就留空，不拿「常用特工」冒充本局英雄。
+   - 仍无法确定就留空，不拿「常用特工」冒充本局英雄；
+   - 同队英雄唯一：按「自己锁定 > 抓包 > WeGame 同场战绩 > 日志线索」依次占用，后来者若与队友撞了同一个英雄就留空，绝不显示重复英雄。
 5. **界面渲染**：主程序起一个本地 HTTP 服务返回内嵌的 HTML/CSS/JS，`VacShell.exe`（WebView2）加载它；每行右侧 ⚡ 按钮复制简版一行（`playerBrief`），复制图标按钮复制完整数据（`playerText`）。
 
 ## 关键模块（ValorantCNLive.py）
