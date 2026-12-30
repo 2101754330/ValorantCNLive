@@ -274,10 +274,12 @@ def log_match_info(log_path, n=10, tail_bytes=0):
       3. 对局中的 "[ReconnectSpectate] Connection restored player=<显示名> ... spawned=<代号>_PC_C_xxx"，
          把显示名对应到英雄代号（显示名与 WeGame 昵称一致，如「厉沧澜」）；
       4. 自己锁定的英雄（Pregame_SelectCharacter/LockCharacter URL 里的英雄 UUID 或 Current character）。
-    返回 dict：subjects / pregame_local / by_subject / spawn_by_name / self_subject / self_agent /
+    返回 dict：subjects / pregame_local / pregame_epoch / end_local / end_epoch /
+              by_subject / spawn_by_name / self_subject / self_agent /
               early / late / party / team_of。
     """
-    info = {"subjects": [], "pregame_local": "", "pregame_epoch": 0.0, "by_subject": {},
+    info = {"subjects": [], "pregame_local": "", "pregame_epoch": 0.0,
+            "end_local": "", "end_epoch": 0.0, "by_subject": {},
             "spawn_by_name": {}, "self_subject": "", "self_agent": "", "early": [], "late": [],
             "party": [], "team_of": {}}
     txt = _read_log_text(log_path, tail_bytes)
@@ -331,6 +333,20 @@ def log_match_info(log_path, n=10, tail_bytes=0):
         if "Loopstate changed" in line and " to INGAME" in line:
             ing_raw = _log_line_dt(line)
             break
+    # 本局结束时间（INGAME -> MENUS）：用来判断 WeGame 近期战绩里的某场是不是「这一局」，
+    # 而不是这局之后又打的另一局（此前会把后一局英雄混进本局，导致一队两个捷风）。
+    end_raw = None
+    if t0raw is not None:
+        for line in seg_lines:
+            if "Loopstate changed" in line and "INGAME to MENUS" in line:
+                end_raw = _log_line_dt(line)
+                if end_raw is not None:
+                    try:
+                        info["end_local"] = (end_raw + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+                        info["end_epoch"] = end_raw.replace(tzinfo=timezone.utc).timestamp()
+                    except Exception:
+                        pass
+                    break
     first = {}      # subject -> (行号, 距 PREGAME 的秒数)
     paired = {}     # subject -> [紧跟在它 Subject 行后面的 GameName]
     loose = []      # [(行号, GameName)]：前面没有紧挨着新 Subject 的刷新记录
@@ -843,33 +859,53 @@ class Bridge:
 
     # ---- 本局英雄：从各玩家近期对局里找出「这一局」 ----
     @staticmethod
-    def _battle_key(b, pregame_local):
-        """给一条近期战绩生成「是否属于本局」的标识：同局所有玩家的 dtEventTime 完全相同。"""
+    def _battle_key(b, pregame_local, end_local=""):
+        """给一条近期战绩生成「是否属于本局」的标识：同局所有玩家的 dtEventTime 完全相同。
+
+        除了不能早于本局选人开始，若日志里已经记录了本局结束时间（INGAME -> MENUS），
+        还必须不晚于结束时间 + 10 分钟容差；否则会把之后又打的下一局当成这一局。
+        """
         t = (b.get("dtEventTime") or "").strip()
         done = b.get("isCompleted")
         live = done is False or done == 0 or str(done).lower() in ("0", "false")
+        if live and not t:
+            return "__live__"
         if not t:
-            return "__live__" if live else ""
+            return ""
         if pregame_local and t < pregame_local:
             return ""          # 结束时间早于本局选人开始 -> 是上一局
+        if end_local:
+            try:
+                t_dt = datetime.strptime(t[:19], "%Y-%m-%d %H:%M:%S")
+                end_dt = datetime.strptime(end_local[:19], "%Y-%m-%d %H:%M:%S")
+                if t_dt > end_dt + timedelta(minutes=10):
+                    return ""  # 晚于本局结束 -> 是之后打的下一局
+                if end_dt >= t_dt:
+                    # 已结束的对局：结束时间应不早于选人开始
+                    if pregame_local and end_dt < datetime.strptime(pregame_local[:19], "%Y-%m-%d %H:%M:%S"):
+                        return ""
+            except Exception:
+                pass
         return t
 
     @classmethod
-    def _pick_match_key(cls, raw_battles, pregame_local):
+    def _pick_match_key(cls, raw_battles, pregame_local, end_local=""):
         cnt = {}
         for bs in raw_battles:
             seen = set()
             for b in bs:
-                key = cls._battle_key(b, pregame_local)
+                key = cls._battle_key(b, pregame_local, end_local)
                 if key and key not in seen:
                     seen.add(key)
                     cnt[key] = cnt.get(key, 0) + 1
         if not cnt:
             return None
-        key = max(cnt, key=lambda k: cnt[k])
-        if cnt[key] < 3:       # 至少 3 名玩家都有这局才认定为「本局」
+        # 同一批人可能连续打了好几局且 dtEventTime 都晚于选人时间；真正属于本局的是
+        # 时间上最接近选人开始的那一局（最早出现的合格时间点），而不是人数最多的那一局。
+        keys = [k for k, c in cnt.items() if c >= 3]  # 至少 3 名玩家都有这局才认定为「本局」
+        if not keys:
             return None
-        return key
+        return min(keys, key=lambda k: (0 if k == "__live__" else 1, k))
 
     # ---- high level query ----
     def query_all(self, subjects, progress=None, log_info=None):
@@ -878,6 +914,7 @@ class Bridge:
                 progress(m)
         linfo = log_info or {}
         pregame_local = linfo.get("pregame_local") or ""
+        end_local = linfo.get("end_local") or ""
         hints = linfo.get("by_subject") or {}
         spawn_map = linfo.get("spawn_by_name") or {}
 
@@ -1090,17 +1127,13 @@ class Bridge:
         #    在所有人的近期战绩里找人数最多的那个时间点，并且不能早于本局选人开始时间；
         # 3) 查不到（对局还没结算完/有人之后又打了好几场）就退回日志里能确定的线索；
         # 4) 都没有就留空，不拿「常用特工」冒充。
-        cur_key = self._pick_match_key(raw_battles, pregame_local)
+        cur_key = self._pick_match_key(raw_battles, pregame_local, end_local)
+        cands = []
         for k, p in enumerate(players):
-            an = (live_raw.get(p["subject"]) or {}).get("agent") or ""
-            if an:
-                p["agent_now"] = an
-                p["agent_src"] = "live"
-                continue
             m = None
             if cur_key is not None:
                 for b in raw_battles[k]:
-                    if self._battle_key(b, pregame_local) != cur_key:
+                    if self._battle_key(b, pregame_local, end_local) != cur_key:
                         continue
                     cid = (b.get("characterId") or "").lower()
                     an2 = uuid2name.get(cid, "")
@@ -1111,19 +1144,51 @@ class Bridge:
                              "map": (b.get("mapId") or "").split("/")[-1],
                              "time": b.get("dtEventTime") or ""}
                     break
-            if m:
-                p["match"] = m
-                p["agent_now"] = m["agent"]
-                p["agent_src"] = "match"
-                continue
-            an = hints.get(p["subject"]) or ""
-            if not an:
+            an_live = (live_raw.get(p["subject"]) or {}).get("agent") or ""
+            hint = hints.get(p["subject"]) or ""
+            if not hint:
                 base_name = (p.get("name") or "").split("#")[0].strip().lower()
-                an = spawn_map.get(base_name, "")
-            if not an and p.get("self") and linfo.get("self_subject") and linfo.get("self_subject") == p["subject"]:
-                an = linfo.get("self_agent") or ""
-            p["agent_now"] = an
-            p["agent_src"] = "log" if an else ""
+                hint = spawn_map.get(base_name, "")
+            self_log = ""
+            if p.get("self") and linfo.get("self_subject") and linfo.get("self_subject") == p["subject"]:
+                self_log = linfo.get("self_agent") or ""
+            cands.append({"m": m, "live": an_live, "log": hint, "self": self_log})
+
+        # 同一支队伍里英雄不可能重复（标准/极速模式都是双方各禁选一次）。按可靠程度
+        # 依次占用：自己锁定 > 游戏抓包 > WeGame 同场战绩 > 日志线索；后来者若和队友
+        # 撞了同一个英雄，宁可不显示也不显示错的（修复一队出现两个捷风）。
+        used = {}
+
+        def _take(i, agent, src, meta=None):
+            p = players[i]
+            a = (agent or "").strip()
+            if not a:
+                return False
+            u = used.setdefault(p["team"], set())
+            if a in u:
+                return False
+            u.add(a)
+            p["agent_now"] = a
+            p["agent_src"] = src
+            if meta:
+                p["match"] = meta
+            return True
+
+        for i, p in enumerate(players):
+            if p.get("self"):
+                _take(i, cands[i]["self"], "log")
+        for i, p in enumerate(players):
+            if not p.get("agent_now"):
+                _take(i, cands[i]["live"], "live")
+        for i, p in enumerate(players):
+            if not p.get("agent_now"):
+                _take(i, (cands[i]["m"] or {}).get("agent", ""), "match", cands[i]["m"])
+        for i, p in enumerate(players):
+            if not p.get("agent_now"):
+                _take(i, cands[i]["log"], "log")
+        for p in players:
+            p["agent_now"] = p.get("agent_now") or ""
+            p["agent_src"] = p.get("agent_src") or ""
 
         # 每个玩家的 team 由抓包/日志分队给出（好友+第一批 Subject 是队友，之后一批是对手）；
         # 蓝方在前、红方在后，队内自己排第一、其余按 ACS 降序
