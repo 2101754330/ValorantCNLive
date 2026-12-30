@@ -5,7 +5,7 @@
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4)
 ![python](https://img.shields.io/badge/python-3.12%20%7C%203.13-3776AB)
 ![license](https://img.shields.io/badge/license-MIT-green)
-![release](https://img.shields.io/badge/release-v1.0.5-orange)
+![release](https://img.shields.io/badge/release-v1.0.6-orange)
 
 ![界面预览](assets/preview.png)
 

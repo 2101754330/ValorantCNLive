@@ -33,6 +33,7 @@ MATCH_PATH_RE = re.compile(
 BODY_CLOSE_RE = re.compile(r"</body>", re.IGNORECASE)
 
 _live_memo = {"match_id": "", "sig": "", "ts": 0.0}
+_seen_mids = deque(maxlen=32)  # 记录近期出现过的 match_id 顺序，防上一局延迟响应覆盖新一局
 _dispatched = {}              # cmd_id -> dispatch timestamp (anti-duplicate lease)
 _finished_q = deque(maxlen=256)
 _finished_set = set()
@@ -41,7 +42,7 @@ AGENT_JS = r"""
 (function(){
   if (window.__vacnlAgent) return; window.__vacnlAgent = true;
   var done = {}, doneOrder = []; var fails = 0;
-  var CONC = 8, REQ_TIMEOUT = 4000;
+  var CONC = 8, REQ_TIMEOUT = 7000;
   function markDone(id){
     if(done[id]) return;
     done[id] = 1;
@@ -245,6 +246,11 @@ def _save_live_match(kind, match_id, obj):
             return
         mid = (match_id or "").lower()
         now = time.time()
+        # 若已切到更新的对局 match_id，忽略上一局延迟到达的旧响应
+        if mid and _seen_mids and mid in _seen_mids and _seen_mids[-1] != mid:
+            return
+        if mid and (not _seen_mids or _seen_mids[-1] != mid):
+            _seen_mids.append(mid)
         merged = {}
         prev_kind = ""
         try:
@@ -400,7 +406,7 @@ def response(flow: "http.HTTPFlow"):
             raw = flow.response.content or b""
             if b"__agent.js" not in raw:
                 html = raw.decode("utf-8", "replace")
-                inject = '<script src="/__agent.js?v=5"></script>'
+                inject = '<script src="/__agent.js?v=6"></script>'
                 if BODY_CLOSE_RE.search(html):
                     html = BODY_CLOSE_RE.sub(lambda m: inject + m.group(0), html, count=1)
                 else:

@@ -1122,10 +1122,15 @@ class Bridge:
         now = time.time()
         if self._season_cache and now - self._season_cache[0] < 6 * 3600 and self._season_cache[1]:
             return self._season_cache[1], self._season_cache[2]
-        base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}, stop_flag=stop_flag) or {}
-        if not base.get("current_chapter_id") and not (stop_flag and stop_flag()):
-            time.sleep(0.25)
-            base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}, stop_flag=stop_flag) or base
+        base = {}
+        for attempt in range(3):
+            if stop_flag and stop_flag():
+                break
+            if attempt > 0:
+                time.sleep(0.35 * attempt)
+            base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}, stop_flag=stop_flag) or {}
+            if base.get("current_chapter_id"):
+                break
         sid = base.get("current_chapter_id") or ""
         season_name = ""
         for s in base.get("seasons", []):
@@ -1136,6 +1141,112 @@ class Bridge:
         else:
             season_name = ""
         return sid, season_name
+
+    @staticmethod
+    def _live_teams_map(live_raw, my_subject):
+        """从抓包 live_raw 提取官方分队映射 {subject: 0|1}。"""
+        out = {}
+        if not live_raw:
+            return out
+        self_team_id = (live_raw.get(my_subject) or {}).get("team") or ""
+        for s, e in live_raw.items():
+            if not isinstance(e, dict):
+                continue
+            if e.get("ally") is True:
+                out[s] = 0
+            elif e.get("ally") is False:
+                out[s] = 1
+            else:
+                t = e.get("team") or ""
+                if t and self_team_id:
+                    out[s] = 0 if t == self_team_id else 1
+        return out
+
+    @classmethod
+    def patch_match_inplace(cls, data, linfo, live_raw):
+        """同一局名单未变时，零接口开销地把最新日志/抓包里的英雄、分队与地图补进当前结果。"""
+        if not data or not data.get("players"):
+            return False
+        players = data["players"]
+        linfo = linfo or {}
+        live_raw = live_raw or {}
+        hints = linfo.get("by_subject") or {}
+        spawn_map = linfo.get("spawn_by_name") or {}
+        my_subject = (data.get("self_subject") or linfo.get("self_subject") or "").lower()
+        live_teams = cls._live_teams_map(live_raw, my_subject)
+
+        before = (
+            data.get("map_name") or "",
+            bool(data.get("live_active")),
+            [(p["subject"], p.get("team"), p.get("agent_now") or "", p.get("agent_src") or "") for p in players],
+        )
+
+        # 1) 如有抓包官方分队，更新分队
+        for p in players:
+            if p["subject"] in live_teams:
+                p["team"] = live_teams[p["subject"]]
+
+        # 2) 按可靠优先级重新分配本局英雄（自己锁定 > 抓包 > 已有同场战绩 > 日志线索），同队唯一
+        cands = []
+        for p in players:
+            m = p.get("match") if p.get("agent_src") == "match" else None
+            an_live = (live_raw.get(p["subject"]) or {}).get("agent") or ""
+            hint = hints.get(p["subject"]) or ""
+            if not hint:
+                base_name = (p.get("name") or "").split("#")[0].strip().lower()
+                hint = spawn_map.get(base_name, "")
+            self_log = ""
+            if p.get("self") and linfo.get("self_subject") and linfo.get("self_subject") == p["subject"]:
+                self_log = linfo.get("self_agent") or ""
+            cands.append({"m": m, "live": an_live, "log": hint, "self": self_log})
+            p["agent_now"] = ""
+            p["agent_src"] = ""
+
+        used = {}
+
+        def _take(i, agent, src, meta=None):
+            p = players[i]
+            a = (agent or "").strip()
+            if not a:
+                return False
+            u = used.setdefault(p["team"], set())
+            if a in u:
+                return False
+            u.add(a)
+            p["agent_now"] = a
+            p["agent_src"] = src
+            if meta:
+                p["match"] = meta
+            return True
+
+        for i, p in enumerate(players):
+            if p.get("self"):
+                _take(i, cands[i]["self"], "log")
+        for i, p in enumerate(players):
+            if not p.get("agent_now"):
+                _take(i, cands[i]["live"], "live")
+        for i, p in enumerate(players):
+            if not p.get("agent_now"):
+                _take(i, (cands[i]["m"] or {}).get("agent", ""), "match", cands[i]["m"])
+        for i, p in enumerate(players):
+            if not p.get("agent_now"):
+                _take(i, cands[i]["log"], "log")
+
+        if linfo.get("map_name"):
+            data["map_name"] = linfo["map_name"]
+        if live_raw:
+            data["live_active"] = True
+        players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
+
+        after = (
+            data.get("map_name") or "",
+            bool(data.get("live_active")),
+            [(p["subject"], p.get("team"), p.get("agent_now") or "", p.get("agent_src") or "") for p in players],
+        )
+        if after != before:
+            data["fetched_at"] = time.time()
+            return True
+        return False
 
     # ---- high level query ----
     def query_all(self, subjects, progress=None, log_info=None, stop_flag=None):
@@ -1149,10 +1260,12 @@ class Bridge:
         hints = linfo.get("by_subject") or {}
         spawn_map = linfo.get("spawn_by_name") or {}
 
-        # 基础信息（缓存当前幕，减少每次刷新的串行等待）
+        # 基础信息（缓存当前幕，若获取失败直接中止，绝不带空 sid 查出全员空白战绩）
         sid, season_name = self._get_season(stop_flag=stop_flag)
         if stop_flag and stop_flag():
             raise RuntimeError("已取消查询")
+        if not sid:
+            raise RuntimeError("获取当前赛季信息失败（WeGame 页面可能暂时无响应，请刷新 WeGame 页面后重试）")
 
         # 优先取游戏日志里的 self_subject，避免 WeGame 与游戏客户端登录不同账号时串成 11 人
         my_subject = (linfo.get("self_subject") or "").strip().lower()
@@ -1183,33 +1296,25 @@ class Bridge:
         # 游戏客户端自己的选人/对局接口抓包（match_live.json）：最准的本局英雄/分队/名单来源。
         live_raw = load_live_match(pregame_local, linfo.get("pregame_epoch") or 0.0, match_id=linfo.get("match_id") or "")
         live_team_of = {}
-        self_team_id = ""
-        if live_raw and (log_match_id or any(s in live_raw for s in subjects)):
-            self_team_id = (live_raw.get(my_subject) or {}).get("team") or ""
-
-            def _live_team(s):
-                e = live_raw.get(s) or {}
-                if e.get("ally") is True:
-                    return 0
-                if e.get("ally") is False:
-                    return 1
-                t = e.get("team") or ""
-                if t and self_team_id:
-                    return 0 if t == self_team_id else 1
-                return None
-
-            for s in live_raw:
-                lt = _live_team(s)
-                if lt is not None:
-                    live_team_of[s] = lt
-
-            # core-game 抓包拿全双方（>=8 人）时，剔除日志里可能误补的旧组队好友，并用抓包补齐缺漏玩家
+        if live_raw and (log_match_id or any(s in live_raw for s in subjects) or not subjects):
+            live_team_of = self._live_teams_map(live_raw, my_subject)
             if len(live_raw) >= 8:
-                party_set = set(str(x).lower() for x in (linfo.get("party") or []))
-                subjects = [s for s in subjects if (s in live_raw or s not in party_set)]
-            for s in live_raw:
-                if s not in subjects and len(subjects) < 10 and s in live_team_of:
-                    subjects.append(s)
+                # core-game 官方全员抓包（>=8 人）：直接以官方名单为准，剔除日志里任何误补的旧好友/噪声
+                ordered_live = []
+                if my_subject and my_subject in live_raw:
+                    ordered_live.append(my_subject)
+                for s in live_raw:
+                    if s not in ordered_live:
+                        ordered_live.append(s)
+                subjects = ordered_live[:10]
+            else:
+                # pregame 抓包（通常 5 名我方队员）：剔除不在抓包里的误补旧好友，并补齐缺漏队友
+                if len(live_raw) >= 4:
+                    party_set = set(str(x).lower() for x in (linfo.get("party") or []))
+                    subjects = [s for s in subjects if (s in live_raw or s not in party_set)]
+                for s in live_raw:
+                    if s not in subjects and len(subjects) < 10 and (s in live_team_of or not live_team_of):
+                        subjects.append(s)
         else:
             live_raw = {}
         pr("当前幕: %s (%s)" % (season_name or "?", sid))
@@ -1231,8 +1336,8 @@ class Bridge:
         while len(res) < len(items):
             res.append({})
 
-        def _role_ok(i):
-            row = res[i] if i < len(res) else {}
+        def _item_ok(idx):
+            row = res[idx] if idx < len(res) else {}
             if not isinstance(row, dict) or row.get("ok") is False:
                 return False
             if str(row.get("status") or "") not in ("", "200"):
@@ -1244,38 +1349,39 @@ class Bridge:
                 jj = json.loads(txt)
             except Exception:
                 return False
-            return bool(jj.get("role_info"))
+            if not isinstance(jj, dict):
+                return False
+            kind = idx % PER
+            if kind == 0:    # GetRoleInfo
+                return bool(jj.get("role_info"))
+            if kind == 1:    # GetBattleReport
+                return bool(jj.get("season")) or ((jj.get("result") or {}).get("error_code") == 0)
+            return ((jj.get("result") or {}).get("error_code") == 0) or ("battles" in jj)
 
-        # 某个玩家资料请求没成功（网络抖动/偶发限流）→ 只把这几个人重试一次
-        bad = [k for k in range(len(subjects)) if not _role_ok(PER * k)]
-        if bad and not (stop_flag and stop_flag()):
-            if len(bad) == len(subjects):
-                time.sleep(0.4)
-            retry_items = []
-            for k in bad:
-                s = subjects[k]
-                retry_items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
-                retry_items.append({"url": URL_VAL + "GetBattleReport",
-                                    "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
-                retry_items.append({"url": URL_VAL + "GetRecentBattles",
-                                    "body": {"from_src": SRC, "subject": s}})
+        # 逐请求校验（含 GetRoleInfo / GetBattleReport / GetRecentBattles），任意子请求偶发失败均单独补重（最多 2 轮）
+        for retry_pass in range(2):
+            if stop_flag and stop_flag():
+                break
+            bad_idx = [i for i in range(len(items)) if not _item_ok(i)]
+            if not bad_idx:
+                break
+            time.sleep(0.35 + 0.35 * retry_pass)
+            retry_items = [items[i] for i in bad_idx]
             try:
                 r2 = self.batch(retry_items, timeout=30, stop_flag=stop_flag)
             except Exception:
                 r2 = None
             if r2 and r2.get("results"):
                 rr2 = r2["results"]
-                for bi, k in enumerate(bad):
-                    for j in range(PER):
-                        ridx = PER * bi + j
-                        if ridx >= len(rr2):
-                            continue
-                        row2 = rr2[ridx] or {}
-                        if row2.get("ok") is False or not row2.get("text"):
-                            continue
-                        if str(row2.get("status") or "") not in ("", "200"):
-                            continue
-                        res[PER * k + j] = row2
+                for ri, orig_i in enumerate(bad_idx):
+                    if ri >= len(rr2):
+                        continue
+                    row2 = rr2[ri] or {}
+                    if row2.get("ok") is False or not row2.get("text"):
+                        continue
+                    if str(row2.get("status") or "") not in ("", "200"):
+                        continue
+                    res[orig_i] = row2
 
         def jget(i):
             try:
@@ -1434,6 +1540,7 @@ class Bridge:
         players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
         return {"sid": sid, "season_name": season_name, "self_subject": my_subject,
                 "match_id": linfo.get("match_id") or "", "map_name": linfo.get("map_name") or "",
+                "live_active": bool(live_raw),
                 "fetched_at": time.time(), "players": players}
 
     # ---- stop ----
@@ -2267,6 +2374,9 @@ def run_gui():
             self.stop_flag = False
             self.gen = 0
             self.last_subs = []
+            self._fetched_mid = ""
+            self._fetched_subs = set()
+            self._last_fail_at = 0.0
             self.log_path = detect_log_path()
             self.last_poll = 0.0
             self.ui_was_seen = False
@@ -2283,8 +2393,9 @@ def run_gui():
             self.ui_was_seen = True
             if self.data:
                 m_part = (" · " + self.data["map_name"]) if self.data.get("map_name") else ""
-                info = "%s%s · %d 人 · 更新 %s ｜ 日志：%s" % (
-                    self.data.get("season_name") or "—", m_part, len(self.data.get("players") or []),
+                lv_part = " · 实时抓包 ✓" if self.data.get("live_active") else ""
+                info = "%s%s%s · %d 人 · 更新 %s ｜ 日志：%s" % (
+                    self.data.get("season_name") or "—", m_part, lv_part, len(self.data.get("players") or []),
                     time.strftime("%H:%M:%S", time.localtime(self.data.get("fetched_at") or 0)), self.log_path)
                 fetched_at = self.data.get("fetched_at") or 0
             else:
@@ -2324,61 +2435,68 @@ def run_gui():
         def _poll_loop(self):
             last_sig = None
             last_live_sig = None
-            last_match_id = ""
             while True:
                 time.sleep(3)
                 try:
                     if not (self.connected and not self.busy):
                         continue
-                    refreshed = False
                     try:
                         stt = os.stat(self.log_path)
                         sig = (stt.st_mtime_ns, stt.st_size)
                     except Exception:
                         sig = None
-                    if sig is not None and sig != last_sig:
+                    try:
+                        stl = os.stat(LIVE_FILE)
+                        lsig = (stl.st_mtime_ns, stl.st_size)
+                    except Exception:
+                        lsig = None
+                    retry_due = bool(self._last_fail_at and (time.time() - self._last_fail_at >= 12.0))
+                    if sig == last_sig and lsig == last_live_sig and not retry_due:
+                        continue
+                    linfo = log_match_info(self.log_path)
+                    cur_mid = linfo.get("match_id") or ""
+                    live = load_live_match(linfo.get("pregame_local") or "",
+                                           linfo.get("pregame_epoch") or 0.0,
+                                           match_id=cur_mid)
+                    wanted = set(str(x).lower() for x in (linfo.get("subjects") or []) if x)
+                    if linfo.get("self_subject"):
+                        wanted.add(linfo["self_subject"].lower())
+                    if live and (cur_mid or any(s in wanted for s in live) or not wanted):
+                        wanted.update(live.keys())
+                    else:
+                        live = {}
+
+                    need_query = False
+                    if wanted:
+                        if cur_mid and cur_mid != self._fetched_mid:
+                            need_query = True
+                        elif not self.data:
+                            need_query = True
+                        elif wanted - self._fetched_subs:
+                            need_query = True
+
+                    if need_query:
+                        # 若刚刚刷新失败，至少间隔 12 秒再自动重试，避免持续刷屏报错
+                        if self._last_fail_at and time.time() - self._last_fail_at < 12.0:
+                            continue
                         last_sig = sig
-                        try:
-                            linfo = log_match_info(self.log_path)
-                            subs = linfo.get("subjects") or []
-                            mid = linfo.get("match_id") or ""
-                            if mid:
-                                last_match_id = mid
-                            if subs and subs != self.last_subs:
-                                self.log("检测到新的对局名单（%d 人），自动刷新…" % len(subs))
-                                refreshed = self.start_refresh()
-                        except Exception:
-                            pass
-                    # 游戏客户端选人/对局匹配抓包更新后（例如队友英雄刚锁定或进入对局拿到全员），
-                    # 若当前表里缺人或缺英雄，就自动再刷一次
-                    if not refreshed:
-                        try:
-                            stl = os.stat(LIVE_FILE)
-                            lsig = (stl.st_mtime_ns, stl.st_size)
-                        except Exception:
-                            lsig = None
-                        if lsig is not None and lsig != last_live_sig:
-                            last_live_sig = lsig
+                        last_live_sig = lsig
+                        self.log("检测到新的对局或名单变化（%d 人），自动刷新…" % len(wanted))
+                        self.start_refresh()
+                        continue
+
+                    last_sig = sig
+                    last_live_sig = lsig
+                    # 同一局名单没变，但日志或抓包补齐了新英雄/分队/地图 → 零请求即时补全到界面
+                    if self.data and (not cur_mid or cur_mid == (self.data.get("match_id") or "")):
+                        if Bridge.patch_match_inplace(self.data, linfo, live):
                             try:
-                                cur_mid = (self.data or {}).get("match_id") or last_match_id
-                                live = load_live_match("", time.time() - 15 * 60, match_id=cur_mid)
-                                cur = (self.data or {}).get("players") or []
-                                if live and cur:
-                                    cur_subj = set(p.get("subject") for p in cur)
-                                    if cur_mid or any(s in cur_subj for s in live):
-                                        new_in_live = any(s not in cur_subj for s in live)
-                                        need = bool(new_in_live)
-                                        if not need and len(self.last_subs) >= 8:
-                                            for p in cur:
-                                                an = (live.get(p.get("subject")) or {}).get("agent") or ""
-                                                if an and (p.get("agent_now") or "") != an:
-                                                    need = True
-                                                    break
-                                        if need:
-                                            self.log("已拿到本局英雄数据，自动刷新…")
-                                            self.start_refresh()
+                                RESULT_FILE.write_text(json.dumps(self.data, ensure_ascii=False, indent=1),
+                                                       encoding="utf-8")
                             except Exception:
                                 pass
+                            self.status = "已更新 ✓ %s" % time.strftime("%H:%M:%S")
+                            self.log("已实时补全本局英雄/地图数据。")
                 except Exception:
                     pass
 
@@ -2470,6 +2588,7 @@ def run_gui():
             except Exception as e:
                 if self._is_aborted(gen):
                     return
+                self._last_fail_at = time.time()
                 self.log("刷新出错: %s" % e)
                 self.error_msg = "刷新出错：%s" % e
                 self.state = "error"
@@ -2481,12 +2600,19 @@ def run_gui():
 
         def _fetch_sync(self, gen):
             linfo = log_match_info(self.log_path)
-            subs = linfo["subjects"]
+            subs = list(linfo["subjects"])
+            live = load_live_match(linfo.get("pregame_local") or "",
+                                   linfo.get("pregame_epoch") or 0.0,
+                                   match_id=linfo.get("match_id") or "")
+            if live and (linfo.get("match_id") or any(s in live for s in subs) or not subs):
+                for s in live:
+                    if s not in subs:
+                        subs.append(s)
             if not subs:
-                self.log("日志里还没找到对局名单（Subject）。请先进入/打完一局。")
+                self.log("日志与抓包里都还没找到对局名单。请先进入一局。")
                 self.error_msg = ""
                 self.state = "connected"
-                self.status = "日志里没有对局名单"
+                self.status = "暂无对局名单"
                 return
             if self._is_aborted(gen):
                 return
@@ -2506,6 +2632,9 @@ def run_gui():
                 return
             self.data = data
             self.last_subs = subs
+            self._fetched_mid = linfo.get("match_id") or ""
+            self._fetched_subs = set(p["subject"] for p in (data.get("players") or []))
+            self._last_fail_at = 0.0
             try:
                 RESULT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
             except Exception:
