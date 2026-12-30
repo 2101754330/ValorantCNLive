@@ -64,6 +64,7 @@ MITM_ALLOW_HOSTS = (
     r"^[a-z0-9-]+-glz-[a-z0-9-]+\.val\.qq\.com(?::\d+)?$",
 )
 MITM_LOG_MAX_BYTES = 1024 * 1024
+PLAYER_CACHE_TTL = 480.0      # 本机玩家资料短期缓存（8 分钟）：连打/切阶段时跳过已查玩家，仅查新面孔
 
 SUBJ_RE = re.compile(
     r"Subject had empty display name\.\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
@@ -791,6 +792,7 @@ class Bridge:
         self._sink_buf = b""
         self._season_cache = None     # (ts, sid, season_name)
         self._me_cache = None         # (ts, role_info_dict)
+        self._player_cache = {}       # (sid, subject) -> (ts, role_dict, rep_dict, recent_dict)
         self.state = "idle"   # idle | waiting | connected
         for d in (DATA_DIR, RUNTIME_DIR, CONF_DIR):
             d.mkdir(parents=True, exist_ok=True)
@@ -1013,7 +1015,7 @@ class Bridge:
                     return True
             except Exception:
                 pass
-            time.sleep(0.4)
+            time.sleep(0.15)
         return False
 
     # ---- in-page batch call ----
@@ -1064,7 +1066,7 @@ class Bridge:
                                     return o
                 except Exception:
                     pass
-                time.sleep(0.2)
+                time.sleep(0.05)
             return None
         finally:
             self._clear_cmd_if(rid)
@@ -1248,8 +1250,179 @@ class Bridge:
             return True
         return False
 
+    @staticmethod
+    def _parse_battle_ts(dt_str):
+        s = str(dt_str or "").strip()
+        if len(s) < 19:
+            return 0.0
+        try:
+            return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+        except Exception:
+            return 0.0
+
+    @classmethod
+    def _assign_squads(cls, players, raw_battles, linfo=None):
+        """基于同队玩家在 GetRecentBattles 中共享的 partyId（以及蓝方日志组队好友）识别车队。"""
+        n = len(players)
+        if n == 0:
+            return
+        # 以本局所有近期战绩中最新时间戳为基准（兼容实盘与历史日志回放），过滤超过 48 小时的陈旧记录
+        ref_ts = 0.0
+        for bs in raw_battles:
+            for b in (bs or []):
+                ts = cls._parse_battle_ts(b.get("dtEventTime"))
+                if ts > ref_ts:
+                    ref_ts = ts
+
+        parent = list(range(n))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        # 1) 同队共享有效 partyId（Riot/WeGame 在同一车队房间内连打多把会保持相同 partyId）
+        by_team_pid = {}   # (team, partyId) -> [idx, ...]
+        player_mid_pid = []
+        for i, p in enumerate(players):
+            team = p.get("team", 0)
+            mp = {}
+            seen_pids = set()
+            for b in (raw_battles[i] if i < len(raw_battles) else []) or []:
+                pid = str(b.get("partyId") or "").strip().lower()
+                if not pid or len(pid) < 8 or not pid.replace("-", "").strip("0"):
+                    continue
+                mid = _norm_id(b.get("matchId") or "")
+                if mid:
+                    mp[mid] = pid
+                ts = cls._parse_battle_ts(b.get("dtEventTime"))
+                if ref_ts > 0 and ts > 0 and abs(ref_ts - ts) > 48 * 3600:
+                    continue
+                if pid not in seen_pids:
+                    seen_pids.add(pid)
+                    by_team_pid.setdefault((team, pid), []).append(i)
+            player_mid_pid.append(mp)
+
+        for idxs in by_team_pid.values():
+            if len(idxs) >= 2:
+                first_i = idxs[0]
+                for other_i in idxs[1:]:
+                    union(first_i, other_i)
+
+        # 2) 蓝方日志中由 MMR_FetchPlayer 识别出的组队好友（补齐 0 场新号没有 partyId 的情况）
+        party_subs = set(str(x).lower() for x in ((linfo or {}).get("party") or []) if x)
+        if party_subs:
+            self_idx = next((i for i, p in enumerate(players) if p.get("self") and p.get("team") == 0), None)
+            if self_idx is not None:
+                self_mp = player_mid_pid[self_idx]
+                for i, p in enumerate(players):
+                    if i == self_idx or p.get("team") != 0 or p["subject"] not in party_subs:
+                        continue
+                    other_mp = player_mid_pid[i]
+                    conflict = any(mid in other_mp and other_mp[mid] != spid for mid, spid in self_mp.items())
+                    if not conflict:
+                        union(self_idx, i)
+
+        # 3) 按队伍聚合连通分量（>=2 人记为车队；同队有多个相同人数车队时加 A/B 区分）
+        size_names = {2: "双排", 3: "三排", 4: "四排", 5: "五排"}
+        for p in players:
+            p["squad_id"] = 0
+            p["squad_size"] = 1
+            p["squad_label"] = ""
+            p["squad_mates"] = []
+
+        for team in (0, 1):
+            comps = {}
+            for i, p in enumerate(players):
+                if p.get("team") != team:
+                    continue
+                comps.setdefault(find(i), []).append(i)
+            squads = [idxs for idxs in comps.values() if len(idxs) >= 2]
+            if not squads:
+                continue
+            squads.sort(key=lambda idxs: (-len(idxs), -max(float(players[j].get("acs") or 0) for j in idxs)))
+            size_counts = Counter(len(idxs) for idxs in squads)
+            size_seen = {}
+            letters = "ABCD"
+            for sq_num, idxs in enumerate(squads, 1):
+                sz = len(idxs)
+                base_lbl = size_names.get(sz, "%d排" % sz)
+                if size_counts[sz] > 1:
+                    k = size_seen.get(sz, 0)
+                    size_seen[sz] = k + 1
+                    lbl = base_lbl + (letters[k] if k < len(letters) else str(k + 1))
+                else:
+                    lbl = base_lbl
+                names = [players[j].get("name") or "" for j in idxs]
+                for j in idxs:
+                    players[j]["squad_id"] = sq_num
+                    players[j]["squad_size"] = sz
+                    players[j]["squad_label"] = lbl
+                    players[j]["squad_mates"] = [nm for nm in names if nm and nm != players[j].get("name")]
+
+    @staticmethod
+    def _compute_player_tags(p):
+        """生成高价值局内提示标签（最多 2 个，避免刷屏）。"""
+        tags = []
+        lv = p.get("level")
+        games = int(p.get("games") or 0)
+        kd = float(p.get("kd") or 0)
+        acs = float(p.get("acs") or 0)
+        wr = float(p.get("winrate") or 0)
+
+        is_smurf = False
+        if lv is not None and 0 < int(lv) <= 40:
+            if ((games >= 3 and kd >= 1.50)
+                    or (games >= 3 and acs >= 320 and kd >= 1.25)
+                    or (games >= 2 and kd >= 1.80)):
+                is_smurf = True
+                acs_s = (" / ACS %.0f" % acs) if acs > 0 else ""
+                tags.append({
+                    "k": "smurf", "t": "炸鱼",
+                    "tip": "低等级（%d 级）高数据（KD %.2f%s），疑似小号" % (int(lv), kd, acs_s),
+                })
+
+        if not is_smurf and games >= 8 and ((kd >= 1.40 and acs >= 260) or (acs >= 320 and kd >= 1.25) or kd >= 1.55):
+            acs_s = (" / ACS %.0f" % acs) if acs > 0 else ""
+            tags.append({
+                "k": "carry", "t": "大哥",
+                "tip": "赛季核心输出（KD %.2f%s）" % (kd, acs_s),
+            })
+
+        recent = p.get("recent") or []
+        if len(recent) >= 2:
+            w_streak = 0
+            for b in recent:
+                if b.get("won"):
+                    w_streak += 1
+                else:
+                    break
+            l_streak = 0
+            if w_streak == 0:
+                for b in recent:
+                    if not b.get("won"):
+                        l_streak += 1
+                    else:
+                        break
+            if w_streak >= 3:
+                tags.append({"k": "hot", "t": "%d连胜" % w_streak, "tip": "近期 %d 连胜，手感火热" % w_streak})
+            elif w_streak == 2 and len(recent) == 2 and (wr >= 0.55 or kd >= 1.20):
+                tags.append({"k": "hot", "t": "连胜", "tip": "近期 2 场全胜，状态出色"})
+            elif l_streak >= 3:
+                tags.append({"k": "cold", "t": "%d连败" % l_streak, "tip": "近期 %d 连败，状态低迷" % l_streak})
+            elif l_streak == 2 and len(recent) == 2 and (wr < 0.48 or kd < 0.90):
+                tags.append({"k": "cold", "t": "连败", "tip": "近期 2 场连败，状态偏低"})
+
+        return tags[:2]
+
     # ---- high level query ----
-    def query_all(self, subjects, progress=None, log_info=None, stop_flag=None):
+    def query_all(self, subjects, progress=None, log_info=None, stop_flag=None, force_refresh=False):
         def pr(m):
             if progress:
                 progress(m)
@@ -1319,75 +1492,105 @@ class Bridge:
             live_raw = {}
         pr("当前幕: %s (%s)" % (season_name or "?", sid))
 
-        # 每人 3 个接口（GetBattleReport 已包含 damageAvg=回合均伤，省去冗余的 GetRadarInfo，少 25% 请求）
+        # 每人 3 个接口（GetBattleReport 已包含 damageAvg=回合均伤，省去冗余的 GetRadarInfo）
+        # 自动刷新时优先复用本机短期缓存（8 分钟内完整成功的玩家），仅查询新面孔；手动点击「刷新数据」时全量重查
         PER = 3
-        items = []
+        now_ts = time.time()
+        if len(self._player_cache) > 120:
+            for ck in list(self._player_cache.keys()):
+                if ck[0] != sid or now_ts - self._player_cache[ck][0] > PLAYER_CACHE_TTL:
+                    self._player_cache.pop(ck, None)
+
+        raw_by_subj = {}   # subject -> (role_resp, rep_resp, recent_resp)
+        miss_subjects = []
+        cache_hits = 0
         for s in subjects:
-            items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
-            items.append({"url": URL_VAL + "GetBattleReport",
-                          "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
-            items.append({"url": URL_VAL + "GetRecentBattles", "body": {"from_src": SRC, "subject": s}})
-        r = self.batch(items, timeout=45, stop_flag=stop_flag)
-        if stop_flag and stop_flag():
-            raise RuntimeError("已取消查询")
-        if not r or not r.get("results"):
-            raise RuntimeError("WeGame 页面没有响应（连接可能已超时，请刷新 WeGame 页面后重试）")
-        res = list(r["results"])
-        while len(res) < len(items):
-            res.append({})
+            entry = None if force_refresh else self._player_cache.get((sid, s))
+            if entry and (now_ts - entry[0] <= PLAYER_CACHE_TTL):
+                raw_by_subj[s] = (entry[1], entry[2], entry[3])
+                cache_hits += 1
+            else:
+                miss_subjects.append(s)
 
-        def _item_ok(idx):
-            row = res[idx] if idx < len(res) else {}
-            if not isinstance(row, dict) or row.get("ok") is False:
-                return False
-            if str(row.get("status") or "") not in ("", "200"):
-                return False
-            txt = row.get("text") or ""
-            if not txt:
-                return False
-            try:
-                jj = json.loads(txt)
-            except Exception:
-                return False
-            if not isinstance(jj, dict):
-                return False
-            kind = idx % PER
-            if kind == 0:    # GetRoleInfo
-                return bool(jj.get("role_info"))
-            if kind == 1:    # GetBattleReport
-                return bool(jj.get("season")) or ((jj.get("result") or {}).get("error_code") == 0)
-            return ((jj.get("result") or {}).get("error_code") == 0) or ("battles" in jj)
-
-        # 逐请求校验（含 GetRoleInfo / GetBattleReport / GetRecentBattles），任意子请求偶发失败均单独补重（最多 2 轮）
-        for retry_pass in range(2):
+        if miss_subjects:
+            items = []
+            for s in miss_subjects:
+                items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
+                items.append({"url": URL_VAL + "GetBattleReport",
+                              "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
+                items.append({"url": URL_VAL + "GetRecentBattles", "body": {"from_src": SRC, "subject": s}})
+            r = self.batch(items, timeout=45, stop_flag=stop_flag)
             if stop_flag and stop_flag():
-                break
-            bad_idx = [i for i in range(len(items)) if not _item_ok(i)]
-            if not bad_idx:
-                break
-            time.sleep(0.35 + 0.35 * retry_pass)
-            retry_items = [items[i] for i in bad_idx]
-            try:
-                r2 = self.batch(retry_items, timeout=30, stop_flag=stop_flag)
-            except Exception:
-                r2 = None
-            if r2 and r2.get("results"):
-                rr2 = r2["results"]
-                for ri, orig_i in enumerate(bad_idx):
-                    if ri >= len(rr2):
-                        continue
-                    row2 = rr2[ri] or {}
-                    if row2.get("ok") is False or not row2.get("text"):
-                        continue
-                    if str(row2.get("status") or "") not in ("", "200"):
-                        continue
-                    res[orig_i] = row2
+                raise RuntimeError("已取消查询")
+            if not r or not r.get("results"):
+                raise RuntimeError("WeGame 页面没有响应（连接可能已超时，请刷新 WeGame 页面后重试）")
+            res = list(r["results"])
+            while len(res) < len(items):
+                res.append({})
 
-        def jget(i):
-            try:
-                return json.loads(res[i].get("text") or "{}")
-            except Exception:
-                return {}
+            def _item_ok(idx):
+                row = res[idx] if idx < len(res) else {}
+                if not isinstance(row, dict) or row.get("ok") is False:
+                    return False
+                if str(row.get("status") or "") not in ("", "200"):
+                    return False
+                txt = row.get("text") or ""
+                if not txt:
+                    return False
+                try:
+                    jj = json.loads(txt)
+                except Exception:
+                    return False
+                if not isinstance(jj, dict):
+                    return False
+                kind = idx % PER
+                if kind == 0:    # GetRoleInfo
+                    return bool(jj.get("role_info"))
+                if kind == 1:    # GetBattleReport
+                    return bool(jj.get("season")) or ((jj.get("result") or {}).get("error_code") == 0)
+                return ((jj.get("result") or {}).get("error_code") == 0) or ("battles" in jj)
+
+            # 逐请求校验（含 GetRoleInfo / GetBattleReport / GetRecentBattles），任意子请求偶发失败均单独补重（最多 2 轮）
+            for retry_pass in range(2):
+                if stop_flag and stop_flag():
+                    break
+                bad_idx = [i for i in range(len(items)) if not _item_ok(i)]
+                if not bad_idx:
+                    break
+                time.sleep(0.35 + 0.35 * retry_pass)
+                retry_items = [items[i] for i in bad_idx]
+                try:
+                    r2 = self.batch(retry_items, timeout=30, stop_flag=stop_flag)
+                except Exception:
+                    r2 = None
+                if r2 and r2.get("results"):
+                    rr2 = r2["results"]
+                    for ri, orig_i in enumerate(bad_idx):
+                        if ri >= len(rr2):
+                            continue
+                        row2 = rr2[ri] or {}
+                        if row2.get("ok") is False or not row2.get("text"):
+                            continue
+                        if str(row2.get("status") or "") not in ("", "200"):
+                            continue
+                        res[orig_i] = row2
+
+            def jget(i):
+                try:
+                    return json.loads(res[i].get("text") or "{}")
+                except Exception:
+                    return {}
+
+            done_ts = time.time()
+            for mk, s in enumerate(miss_subjects):
+                j0 = jget(PER * mk)
+                j1 = jget(PER * mk + 1)
+                j2 = jget(PER * mk + 2)
+                raw_by_subj[s] = (j0, j1, j2)
+                # 仅当该玩家全部 3 个接口均成功且拿到了昵称时才写入短期缓存
+                if (_item_ok(PER * mk) and _item_ok(PER * mk + 1) and _item_ok(PER * mk + 2)
+                        and (j0.get("role_info") or {}).get("name")):
+                    self._player_cache[(sid, s)] = (done_ts, j0, j1, j2)
 
         players = []
         raw_battles = []
@@ -1400,9 +1603,10 @@ class Bridge:
             team_map[kk] = vv
         named = 0
         for k, s in enumerate(subjects):
-            role = (jget(PER * k).get("role_info") or {})
-            rep = (jget(PER * k + 1).get("season") or {})
-            recent = jget(PER * k + 2)
+            j0, j1, j2 = raw_by_subj.get(s, ({}, {}, {}))
+            role = (j0.get("role_info") or {})
+            rep = (j1.get("season") or {})
+            recent = j2
             if role.get("name"):
                 named += 1
             st = rep.get("stats") or {}
@@ -1536,15 +1740,22 @@ class Bridge:
             p["agent_now"] = p.get("agent_now") or ""
             p["agent_src"] = p.get("agent_src") or ""
 
+        # 车队/组队识别 + 高价值重点标签（疑似小号/炸鱼、大哥、连胜/连败）
+        self._assign_squads(players, raw_battles, linfo=linfo)
+        for p in players:
+            p["tags"] = self._compute_player_tags(p)
+
         # 蓝方在前、红方在后，队内自己排第一、其余按 ACS 降序
         players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
         return {"sid": sid, "season_name": season_name, "self_subject": my_subject,
                 "match_id": linfo.get("match_id") or "", "map_name": linfo.get("map_name") or "",
-                "live_active": bool(live_raw),
+                "live_active": bool(live_raw), "cache_hits": cache_hits,
                 "fetched_at": time.time(), "players": players}
 
     # ---- stop ----
     def stop(self):
+        self._player_cache.clear()
+        self._me_cache = None
         if self.proc is not None:
             try:
                 if os.name == "nt":
@@ -1743,14 +1954,22 @@ main{display:block;padding:14px 22px 24px}
 .row + .row::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:#eef0f3;pointer-events:none}
 .row.sel::before,.row.sel + .row::before{opacity:0}
 
-.who{display:flex;align-items:center;gap:8px;min-width:0}
-.ava{width:26px;height:26px;border-radius:50%;flex:none;display:grid;place-items:center;font:700 11.5px var(--sans);
+.who{display:flex;align-items:center;gap:6px;min-width:0}
+.ava{width:26px;height:26px;border-radius:50%;flex:none;margin-right:2px;display:grid;place-items:center;font:700 11.5px var(--sans);
   background:linear-gradient(135deg,#e6efff,#c9dcff);color:#1d4ed8;border:1px solid rgba(37,99,235,.22)}
 .side-red .ava{background:linear-gradient(135deg,#ffe9e7,#ffd1ce);color:#c22a2f;border-color:rgba(229,72,77,.22)}
 .ava.self{background:linear-gradient(160deg,#ff5b69,#e93646);color:#fff;border-color:rgba(190,30,45,.5);box-shadow:0 3px 8px -3px rgba(234,52,69,.6)}
-.pname{font-size:13px;font-weight:600;color:#1a212e;letter-spacing:.005em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pname{font-size:13px;font-weight:600;color:#1a212e;letter-spacing:.005em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .row.self .pname{font-weight:700}
 .tagself{flex:none;font-size:10px;font-weight:700;letter-spacing:.05em;padding:1.5px 6px;border-radius:6px;background:rgba(255,70,85,.1);color:#e03543;border:1px solid rgba(255,70,85,.26);line-height:1.4}
+.mtag{flex:none;font-size:10px;font-weight:700;letter-spacing:.03em;padding:1.5px 5.5px;border-radius:6px;line-height:1.35;white-space:nowrap}
+.mtag.sq-1{background:#eef2ff;color:#4338ca;border:1px solid rgba(67,56,202,.22)}
+.mtag.sq-2{background:#ecfeff;color:#0e7490;border:1px solid rgba(14,116,144,.22)}
+.mtag.sq-3{background:#f5f3ff;color:#6d28d9;border:1px solid rgba(109,40,217,.22)}
+.mtag.smurf{background:#fff1f2;color:#be123c;border:1px solid rgba(190,18,60,.26)}
+.mtag.carry{background:#fffbeb;color:#b45309;border:1px solid rgba(180,83,9,.26)}
+.mtag.hot{background:#ecfdf5;color:#15803d;border:1px solid rgba(21,128,61,.24)}
+.mtag.cold{background:#f3f4f6;color:#64748b;border:1px solid rgba(100,116,139,.22)}
 
 .rank{display:inline-flex;align-items:center;justify-content:center;padding:2.5px 8px;border-radius:7px;font-size:11.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap;
   background:#f1f3f5;color:#5b6472;border:1px solid rgba(15,23,42,.06)}
@@ -1825,7 +2044,7 @@ main{display:block;padding:14px 22px 24px}
 .d-eyebrow{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.09em;color:var(--ink3);margin-bottom:5px}
 .d-eyebrow i{width:6px;height:6px;border-radius:50%;background:var(--team);display:block}
 .d-name{font-size:21px;font-weight:700;letter-spacing:-.01em;line-height:1.22;color:#0f141d;word-break:break-all}
-.d-name .tagself{vertical-align:3px;margin-left:8px;font-size:10.5px;padding:2px 7px}
+.d-name .tagself,.d-name .mtag{vertical-align:3px;margin-left:6px;font-size:10.5px;padding:2px 7px}
 .d-facts{display:flex;gap:7px;flex-wrap:wrap}
 .fact{display:inline-flex;align-items:baseline;gap:5px;background:rgba(255,255,255,.78);border:1px solid #e9ecf1;border-radius:9px;padding:5px 11px}
 .fact i{font-style:normal;font-size:11px;color:var(--ink3)}
@@ -1982,6 +2201,10 @@ function playerText(p){
   const acsTxt=Number(p.acs||0)>0?f1(p.acs):'—';
   const adrTxt=Number(p.adr||0)>0?f1(p.adr):'—';
   L.push(`${p.name}${p.self?'（自己）':''}`);
+  const bdg=[];
+  if(p.squad_label) bdg.push(p.squad_label+(p.squad_mates&&p.squad_mates.length?'（同车: '+p.squad_mates.join('、')+'）':''));
+  playerTags(p).forEach(t=>bdg.push(t.t));
+  if(bdg.length) L.push('标签: '+bdg.join(' ｜ '));
   L.push(`等级: ${p.level==null?'—':p.level} ｜ 当前段位: ${p.tier_label} ｜ 生涯最高: ${p.max_tier_label||'—'}`);
   L.push(`本赛季: ${p.games} 场 ｜ 胜率 ${pct(p.winrate)} ｜ KD ${f2(p.kd)}${kdaPart} ｜ ACS ${acsTxt} ｜ 爆头率 ${pct(p.hs)} ｜ 回合均伤 ${adrTxt} ｜ 击杀/死亡/助攻 ${p.kills}/${p.deaths}/${p.assists}`);
   if(p.agent_now){
@@ -2010,6 +2233,42 @@ function tierKey(t){
   return 'unranked';
 }
 function kdClass(k){ k=Number(k||0); return k>=1.4?'hot':(k>=1.05?'warm':''); }
+function playerTags(p){
+  if(Array.isArray(p.tags)) return p.tags;
+  const out=[];
+  const lv=p.level, g=Number(p.games||0), kd=Number(p.kd||0), acs=Number(p.acs||0), wr=Number(p.winrate||0);
+  let smurf=false;
+  if(lv!=null && lv>0 && lv<=40 && ((g>=3 && kd>=1.50) || (g>=3 && acs>=320 && kd>=1.25) || (g>=2 && kd>=1.80))){
+    smurf=true;
+    out.push({k:'smurf', t:'炸鱼', tip:`低等级（${lv} 级）高数据（KD ${f2(kd)}${acs>0?' / ACS '+Math.round(acs):''}），疑似小号`});
+  }
+  if(!smurf && g>=8 && ((kd>=1.40 && acs>=260) || (acs>=320 && kd>=1.25) || kd>=1.55)){
+    out.push({k:'carry', t:'大哥', tip:`赛季核心输出（KD ${f2(kd)}${acs>0?' / ACS '+Math.round(acs):''}）`});
+  }
+  const rec=p.recent||[];
+  if(rec.length>=2){
+    let ws=0, ls=0;
+    for(const b of rec){ if(b.won) ws++; else break; }
+    if(!ws) for(const b of rec){ if(!b.won) ls++; else break; }
+    if(ws>=3) out.push({k:'hot', t:ws+'连胜', tip:`近期 ${ws} 连胜，手感火热`});
+    else if(ws===2 && rec.length===2 && (wr>=0.55 || kd>=1.20)) out.push({k:'hot', t:'连胜', tip:'近期 2 场全胜，状态出色'});
+    else if(ls>=3) out.push({k:'cold', t:ls+'连败', tip:`近期 ${ls} 连败，状态低迷`});
+    else if(ls===2 && rec.length===2 && (wr<0.48 || kd<0.90)) out.push({k:'cold', t:'连败', tip:'近期 2 场连败，状态偏低'});
+  }
+  return out.slice(0,2);
+}
+function badgesHtml(p){
+  let h='';
+  if(p.squad_label){
+    const sqCls='sq-'+Math.min(3, Math.max(1, Number(p.squad_id||1)));
+    const tip=p.squad_mates&&p.squad_mates.length?('同队'+p.squad_label+'：'+p.squad_mates.join('、')):('同队'+p.squad_label);
+    h+=`<span class="mtag ${sqCls}" title="${esc(tip)}">${esc(p.squad_label)}</span>`;
+  }
+  playerTags(p).forEach(t=>{
+    h+=`<span class="mtag ${esc(t.k)}" title="${esc(t.tip||t.t)}">${esc(t.t)}</span>`;
+  });
+  return h;
+}
 let toastTimer=0;
 function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove('show'), 1600); }
 async function copyPlayer(p, btn, kind){
@@ -2036,7 +2295,7 @@ function rowHtml(p){
   const ava=(p.name||'?').trim().charAt(0)||'?';
   return `<div class="row ${p.self?'self':''} ${selSubj===p.subject?'sel':''}" data-s="${esc(p.subject)}" tabindex="0" role="button" aria-pressed="${selSubj===p.subject?'true':'false'}">
     <div class="r-main">
-      <div class="who"><span class="ava ${p.self?'self':''}">${esc(ava)}</span><span class="pname" title="${esc(p.name)}">${esc(p.name)}</span>${p.self?'<span class="tagself">自己</span>':''}</div>
+      <div class="who"><span class="ava ${p.self?'self':''}">${esc(ava)}</span><span class="pname" title="${esc(p.name)}">${esc(p.name)}</span>${p.self?'<span class="tagself">自己</span>':''}${badgesHtml(p)}</div>
       <div class="r-rank"><span class="rank rk-${tierKey(p.tier_label)}">${esc(p.tier_label)}</span></div>
       <div class="r-lv num ${low?'low':''}">${esc(lv)}</div>
       <div class="r-kd ${kdClass(kd)}" title="${esc(kdTip)}"><span class="v">${f2(kd)}</span><i class="bar"><b style="width:${kdPct.toFixed(0)}%"></b></i></div>
@@ -2135,7 +2394,7 @@ function drawDetail(){
   const acsNum=Number(p.acs||0), adrNum=Number(p.adr||0);
   let h=`<div class="d-inner">`;
   h+=`<div class="d-head"><div><div class="d-eyebrow"><i></i>${side==='blue'?'蓝方':'红方'} · 选手档案</div>`+
-     `<div class="d-name">${esc(p.name)}${p.self?'<span class="tagself">自己</span>':''}</div></div>`+
+     `<div class="d-name">${esc(p.name)}${p.self?'<span class="tagself">自己</span>':''}${badgesHtml(p)}</div></div>`+
      `<div class="d-facts"><span class="fact"><i>等级</i><b class="num">${p.level==null?'—':esc(p.level)}</b></span>`+
      `<span class="fact"><i>当前段位</i><b>${esc(p.tier_label)}</b></span>`+
      `<span class="fact"><i>生涯最高</i><b>${esc(p.max_tier_label||'—')}</b></span></div></div>`;
@@ -2216,7 +2475,16 @@ if(HOST){
   });
 }
 addEventListener('scroll',()=>{ hd.classList.toggle('scrolled', window.scrollY>4); },{passive:true});
-async function poll(){ try{ const r=await fetch('/api/state?v='+encodeURIComponent(curFetched||0)); applyState(await r.json()); }catch(e){} setTimeout(poll,1000); }
+async function poll(){
+  let ms=800;
+  try{
+    const r=await fetch('/api/state?v='+encodeURIComponent(curFetched||0));
+    const s=await r.json();
+    applyState(s);
+    if(s.state==='connecting'||s.state==='waiting'||s.state==='fetching'||s.busy) ms=350;
+  }catch(e){ ms=1000; }
+  setTimeout(poll, ms);
+}
 poll();
 </script>
 </body>
@@ -2436,7 +2704,7 @@ def run_gui():
             last_sig = None
             last_live_sig = None
             while True:
-                time.sleep(3)
+                time.sleep(0.5)
                 try:
                     if not (self.connected and not self.busy):
                         continue
@@ -2482,7 +2750,7 @@ def run_gui():
                         last_sig = sig
                         last_live_sig = lsig
                         self.log("检测到新的对局或名单变化（%d 人），自动刷新…" % len(wanted))
-                        self.start_refresh()
+                        self.start_refresh(force=False)
                         continue
 
                     last_sig = sig
@@ -2502,7 +2770,7 @@ def run_gui():
 
         def start_connect(self):
             if self.connected:
-                return self.start_refresh()
+                return self.start_refresh(force=True)
             with self.lock:
                 if self.busy:
                     return False
@@ -2570,7 +2838,7 @@ def run_gui():
                     if self.gen == gen:
                         self.busy = False
 
-        def start_refresh(self):
+        def start_refresh(self, force=False):
             if not self.connected:
                 return self.start_connect()
             with self.lock:
@@ -2579,12 +2847,12 @@ def run_gui():
                 self.busy = True
                 gen = self.gen
             self.error_msg = ""
-            threading.Thread(target=self._refresh_job, args=(gen,), daemon=True).start()
+            threading.Thread(target=self._refresh_job, args=(gen, bool(force)), daemon=True).start()
             return True
 
-        def _refresh_job(self, gen):
+        def _refresh_job(self, gen, force=False):
             try:
-                self._fetch_sync(gen)
+                self._fetch_sync(gen, force=force)
             except Exception as e:
                 if self._is_aborted(gen):
                     return
@@ -2598,7 +2866,7 @@ def run_gui():
                     if self.gen == gen:
                         self.busy = False
 
-        def _fetch_sync(self, gen):
+        def _fetch_sync(self, gen, force=False):
             linfo = log_match_info(self.log_path)
             subs = list(linfo["subjects"])
             live = load_live_match(linfo.get("pregame_local") or "",
@@ -2627,7 +2895,9 @@ def run_gui():
                              "如果浏览器把助手页休眠了，刷新一下 WeGame 页面即可。")
             except Exception:
                 pass
-            data = self.bridge.query_all(subs, log_info=linfo, stop_flag=lambda: self._is_aborted(gen))
+            data = self.bridge.query_all(subs, log_info=linfo,
+                                         stop_flag=lambda: self._is_aborted(gen),
+                                         force_refresh=force)
             if self._is_aborted(gen):
                 return
             self.data = data
@@ -2642,7 +2912,12 @@ def run_gui():
             self.error_msg = ""
             self.state = "connected"
             self.status = "已更新 ✓ %s" % time.strftime("%H:%M:%S")
-            self.log("已更新 %d 名玩家数据。" % len(data["players"]))
+            hits = int(data.get("cache_hits") or 0)
+            tot = len(data["players"])
+            if hits > 0:
+                self.log("已更新 %d 名玩家数据（命中本机缓存 %d 人，实查 %d 人）。" % (tot, hits, max(0, tot - hits)))
+            else:
+                self.log("已更新 %d 名玩家数据。" % tot)
 
         def pick_log(self):
             """弹系统文件选择框，手动指定 ShooterGame.log（找不到日志的机器用）。"""
@@ -2778,7 +3053,7 @@ def run_gui():
             if path == "/api/connect":
                 self._send(200, json.dumps({"ok": app.start_connect()}))
             elif path == "/api/refresh":
-                self._send(200, json.dumps({"ok": app.start_refresh()}))
+                self._send(200, json.dumps({"ok": app.start_refresh(force=True)}))
             elif path == "/api/stop":
                 app.request_stop()
                 self._send(200, '{"ok":true}')

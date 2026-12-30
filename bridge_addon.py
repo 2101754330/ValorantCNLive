@@ -2,7 +2,7 @@
 """mitmproxy addon for ValorantCNLive.
 
 - 向 WeGame 无畏契约助手页(www.wegame.com.cn/helper/valorant/*)的 HTML 里注入 /__agent.js
-- /__agent_cmd  -> 返回命令 JSON (来自 <data>/cmd.json)，同时刷新 agent_seen 时间戳，并防多标签页/刷新重复派发
+- /__agent_cmd  -> 异步长轮询返回命令 JSON (来自 <data>/cmd.json)，有任务毫秒级唤醒返回，同时刷新 agent_seen 时间戳并防重复派发
 - /__agent_sink -> 接收页面里执行结果，追加到 <data>/sink.jsonl，并标记已完成、清空 cmd.json
 - 仅对 WeGame 无畏契约助手 HTML GET 去掉 if-none-match/if-modified-since，不修改游戏客户端请求头
 - 只读抓取游戏客户端自己的选人/对局匹配响应（/pregame/v1/matches/<id>[/(select|lock)/<agent>]、
@@ -10,12 +10,14 @@
   <data>/match_live.json。这些请求是游戏客户端本来就发的，只读保存，不重放、不修改。
 数据目录由环境变量 VACNL_DATA_DIR 指定。
 """
+import asyncio
 import gzip
 import json
 import os
 import re
 import time
 from collections import deque
+from urllib.parse import parse_qs, urlsplit
 
 from mitmproxy import http
 
@@ -37,12 +39,19 @@ _seen_mids = deque(maxlen=32)  # 记录近期出现过的 match_id 顺序，防�
 _dispatched = {}              # cmd_id -> dispatch timestamp (anti-duplicate lease)
 _finished_q = deque(maxlen=256)
 _finished_set = set()
+_reload_epoch = 0             # /__agent.js 重载计数：唤醒并结束旧页面的挂起长轮询
+_cid_seq = {}                 # client_id -> latest poll sequence（同页面新请求顶掉旧挂起）
+_active_waiters = 0
+_LONG_POLL_SEC = 12.0
+_LONG_POLL_STEP = 0.08
+_MAX_WAITERS = 4
 
 AGENT_JS = r"""
 (function(){
   if (window.__vacnlAgent) return; window.__vacnlAgent = true;
   var done = {}, doneOrder = []; var fails = 0;
-  var CONC = 8, REQ_TIMEOUT = 7000;
+  var CONC = 8, REQ_TIMEOUT = 7000, CMD_TIMEOUT = 18000;
+  var cid = Math.random().toString(36).slice(2, 10);
   function markDone(id){
     if(done[id]) return;
     done[id] = 1;
@@ -100,12 +109,25 @@ AGENT_JS = r"""
     return out;
   }
   async function loop(){
+    var delay = 50;
+    var tStart = Date.now();
+    var ranCmd = false;
     try{
-      var r = await fetch('/__agent_cmd?ts=' + Date.now(), {cache:'no-store', credentials:'include'});
+      var ac = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var tm = ac ? setTimeout(function(){ try{ ac.abort(); }catch(e){} }, CMD_TIMEOUT) : null;
+      var r;
+      try{
+        var opt = {cache:'no-store', credentials:'include'};
+        if(ac) opt.signal = ac.signal;
+        r = await fetch('/__agent_cmd?wait=1&cid=' + cid + '&ts=' + Date.now(), opt);
+      }finally{
+        if(tm) clearTimeout(tm);
+      }
       if(!r.ok) throw new Error('cmd http ' + r.status);
       var cmd = await r.json();
       fails = 0;
       if(cmd && cmd.id && !done[cmd.id]){
+        ranCmd = true;
         markDone(cmd.id);
         var out = {id: cmd.id, ok: true, page: location.href};
         try{
@@ -119,13 +141,17 @@ AGENT_JS = r"""
           }
         }catch(e){ out.ok = false; out.error = String((e && e.stack) || e); }
         await postSink(out);
+        delay = 30;
+      }else if(Date.now() - tStart < 300){
+        // 刚被重载顶掉或并发挂起满额时稍作停顿，避免空转
+        delay = 350;
       }
     }catch(e){
       fails++;
-      // 不永久停止：浏览器标签页休眠/网络抖动/代理重启后恢复轮询即可自动接上
-      await sleep(Math.min(4000, 400 * Math.min(fails, 8)));
+      // 不永久停止：浏览器标签页休眠/网络抖动/代理重启后恢复长轮询即可自动接上
+      delay = Math.min(4000, 400 * Math.min(fails, 8));
     }
-    setTimeout(loop, 250);
+    setTimeout(loop, delay);
   }
   loop();
 })();
@@ -319,49 +345,108 @@ def _capture_live_match(kind, match_id, resp):
         _save_live_match(kind, match_id, obj)
 
 
-def request(flow: "http.HTTPFlow"):
+def _touch_seen(now=None):
+    try:
+        with open(SEEN_FILE, "w") as f:
+            f.write(str(now if now is not None else time.time()))
+    except Exception:
+        pass
+
+
+def _cmd_file_sig():
+    try:
+        st = os.stat(CMD_FILE)
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
+def _try_take_cmd(now=None):
+    """检查 cmd.json 中是否有未完成且未在租约内的命令；命中则登记派发租约并返回原始字节。"""
+    t = now if now is not None else time.time()
+    try:
+        if not os.path.exists(CMD_FILE):
+            return None
+        with open(CMD_FILE, "rb") as f:
+            raw = f.read() or b"null"
+        parsed = json.loads(raw.decode("utf-8", "ignore"))
+        if not (isinstance(parsed, dict) and parsed.get("id")):
+            return None
+        cid = str(parsed["id"])
+        if len(_dispatched) > 64:
+            for k in list(_dispatched.keys()):
+                if t - _dispatched[k] > 120.0:
+                    _dispatched.pop(k, None)
+        if cid in _finished_set:
+            return None
+        if cid in _dispatched and t - _dispatched[cid] < 15.0:
+            return None
+        _dispatched[cid] = t
+        return raw
+    except Exception:
+        return None
+
+
+async def request(flow: "http.HTTPFlow"):
+    global _reload_epoch, _active_waiters
     try:
         host = (flow.request.pretty_host or "").lower()
-        path = flow.request.path.split("?")[0]
+        parts = urlsplit(flow.request.path)
+        path = parts.path
         if _is_wegame_host(host):
             if path == "/__agent.js":
-                # 页面重载意味着旧页面已取消未完成请求，立即释放派发租约让新页面第一时间接手
+                # 页面重载意味着旧页面已取消未完成请求，立即释放派发租约并唤醒旧挂起长轮询
                 _dispatched.clear()
+                _reload_epoch += 1
                 flow.response = http.Response.make(200, AGENT_JS.encode("utf-8"),
                                                    {"content-type": "application/javascript; charset=utf-8",
                                                     "cache-control": "no-store"})
                 return
             if path == "/__agent_cmd":
                 now = time.time()
-                try:
-                    with open(SEEN_FILE, "w") as f:
-                        f.write(str(now))
-                except Exception:
-                    pass
-                data = b"null"
-                try:
-                    if os.path.exists(CMD_FILE):
-                        with open(CMD_FILE, "rb") as f:
-                            raw = f.read() or b"null"
-                        parsed = json.loads(raw.decode("utf-8", "ignore"))
-                        if isinstance(parsed, dict) and parsed.get("id"):
-                            cid = str(parsed["id"])
-                            # 清理过期的派发记录
-                            if len(_dispatched) > 64:
-                                for k in list(_dispatched.keys()):
-                                    if now - _dispatched[k] > 120.0:
-                                        _dispatched.pop(k, None)
-                            if cid in _finished_set:
-                                data = b"null"
-                            elif cid in _dispatched and now - _dispatched[cid] < 15.0:
-                                data = b"null"
-                            else:
-                                _dispatched[cid] = now
-                                data = raw
-                except Exception:
-                    data = b"null"
-                flow.response = http.Response.make(200, data, {"content-type": "application/json; charset=utf-8",
-                                                                "cache-control": "no-store"})
+                _touch_seen(now)
+                last_sig = _cmd_file_sig()
+                data = _try_take_cmd(now)
+                qs = parse_qs(parts.query)
+                want_wait = (qs.get("wait") or [""])[0] == "1"
+                if data is None and want_wait and _active_waiters < _MAX_WAITERS:
+                    client_id = (qs.get("cid") or ["default"])[0][:24]
+                    if len(_cid_seq) > 32:
+                        _cid_seq.clear()
+                    my_seq = _cid_seq.get(client_id, 0) + 1
+                    _cid_seq[client_id] = my_seq
+                    my_epoch = _reload_epoch
+                    deadline = now + _LONG_POLL_SEC
+                    last_seen = now
+                    last_recheck = now
+                    _active_waiters += 1
+                    try:
+                        while True:
+                            await asyncio.sleep(_LONG_POLL_STEP)
+                            cur_t = time.time()
+                            if cur_t >= deadline:
+                                break
+                            if my_epoch != _reload_epoch or _cid_seq.get(client_id) != my_seq:
+                                break
+                            if getattr(getattr(flow, "client_conn", None), "timestamp_end", None) is not None:
+                                break
+                            if cur_t - last_seen >= 4.0:
+                                _touch_seen(cur_t)
+                                last_seen = cur_t
+                            sig = _cmd_file_sig()
+                            # 文件变动立刻尝试取任务；若存在超时租约每秒顺带复查一次
+                            if sig != last_sig or (sig is not None and cur_t - last_recheck >= 1.0):
+                                last_sig = sig
+                                last_recheck = cur_t
+                                got = _try_take_cmd(cur_t)
+                                if got is not None:
+                                    data = got
+                                    break
+                    finally:
+                        _active_waiters = max(0, _active_waiters - 1)
+                flow.response = http.Response.make(200, data if data is not None else b"null",
+                                                   {"content-type": "application/json; charset=utf-8",
+                                                    "cache-control": "no-store"})
                 return
             if path == "/__agent_sink":
                 body = flow.request.content or b""
@@ -406,7 +491,7 @@ def response(flow: "http.HTTPFlow"):
             raw = flow.response.content or b""
             if b"__agent.js" not in raw:
                 html = raw.decode("utf-8", "replace")
-                inject = '<script src="/__agent.js?v=6"></script>'
+                inject = '<script src="/__agent.js?v=7"></script>'
                 if BODY_CLOSE_RE.search(html):
                     html = BODY_CLOSE_RE.sub(lambda m: inject + m.group(0), html, count=1)
                 else:

@@ -25,8 +25,8 @@
 ## 数据流
 
 1. **名单从哪里来**：国服客户端会把当前对局信息写入 `ShooterGame.log`。程序从文件尾按块倒查最近一次 `Loopstate changed from MENUS to PREGAME`（保留前 4MB 上下文），提取本局唯一 `matchId`、地图名与之后出现的 `Subject had empty display name. <uuid>`；连续撞到同一批对手时，补充切入对局前后（-3s~+12s）的在线状态日志 `No name found for incoming presence <uuid>` / `Notified to update friend ...'s presence`。组队好友在选人阶段起即从选人前的 `MMR_FetchPlayer` 补回；自己优先取日志里的 `self_subject`（避免多号切换串人）。`bridge_addon.py` 抓到的 `match_live.json` 含官方分队与全员名单时优先覆盖日志启发式。
-2. **为什么需要本地网桥**：WeGame 无畏契约助手的战绩接口需要页面登录态（Cookie）。程序不接触账号密码，而是临时起一个仅绑定 `127.0.0.1` 的 mitmproxy（并用 `--allow-hosts` 仅对 `wegame.com.cn` 与 `*-glz-*.val.qq.com` 启用白名单解密，其余应用直连透传），仅在无畏契约助手页 HTML 里注入 `/__agent.js`；脚本每 0.25 秒轮询 `/__agent_cmd`（服务端防多标签页/刷新重复派发，完成后清空 `cmd.json`），8 路并发同源请求接口，结果 `POST /__agent_sink` 落盘到 `runtime\sink.jsonl`。
-3. **调用的接口**：`ValProxy/GetSeasons`（会话内缓存 6 小时）、`ValBattle/GetRoleInfo`、`ValBattle/GetBattleReport`（含 `damageAvg` 回合均伤，无需额外调用 `GetRadarInfo`）、`ValBattle/GetRecentBattles`（全部只读）；某个玩家资料请求失败时会单独重试一次。
+2. **为什么需要本地网桥**：WeGame 无畏契约助手的战绩接口需要页面登录态（Cookie）。程序不接触账号密码，而是临时起一个仅绑定 `127.0.0.1` 的 mitmproxy（并用 `--allow-hosts` 仅对 `wegame.com.cn` 与 `*-glz-*.val.qq.com` 启用白名单解密，其余应用直连透传），仅在无畏契约助手页 HTML 里注入 `/__agent.js`；脚本通过异步长轮询 `/__agent_cmd?wait=1`（挂起最长 12 秒，有任务 80ms 内唤醒，服务端防重复派发并在重载时自动释放旧挂起），8 路并发同源请求接口，结果 `POST /__agent_sink` 落盘到 `runtime\sink.jsonl`。
+3. **调用的接口与短期缓存**：`ValProxy/GetSeasons`（会话内缓存 6 小时）、`ValBattle/GetRoleInfo`、`ValBattle/GetBattleReport`（含 `damageAvg` 回合均伤，无需额外调用 `GetRadarInfo`）、`ValBattle/GetRecentBattles`（全部只读）；全部子请求逐项校验并支持 2 轮精准单条补重。完整成功返回的玩家原始响应会在内存短期缓存 8 分钟（自动刷新时仅查新面孔，手动点「刷新数据」时强制全量重查）。
 4. **本局英雄**：
    - 首选数据桥对游戏客户端自身接口 `/pregame/v1/matches/<id>[/(select|lock)/<agent>]`、`/core-game/v1/matches/<id>` 的**只读抓包**（不修改游戏请求头）：把响应里的玩家 `Subject` 与官方 `CharacterID`、`TeamID` 合并写入 `runtime\match_live.json`（不把 `core-game` 降级回 `pregame`）；`load_live_match()` 优先按本局 `matchId` 精确校验，并按 `CharacterID` 映射成中文英雄名；
    - 抓包不可用时，其次用日志提取的 `matchId` 精确匹配 `GetRecentBattles` 中的同场记录（无 `matchId` 时才退回 `dtEventTime` 同场聚类）；
@@ -40,11 +40,11 @@
 | 模块 / 函数 | 职责 |
 |---|---|
 | `AGENT_NAMES` / `CODENAME_CN` / `MAP_NAMES` | 英雄 UUID、内部代号（忽略大小写）与地图代号 → 国服中文名 |
-| 日志监视 | 每 3 秒检查 `ShooterGame.log` 与 `match_live.json` 是否有变化；采用按块倒查最近 `PREGAME` 的智能窗口读取，与正式查询完全一致 |
+| 日志监视 | 每 0.5 秒检查 `ShooterGame.log` 与 `match_live.json` 的 `os.stat` 是否有变化；采用按块倒查最近 `PREGAME` 的智能窗口读取，名单不变时零请求内存补齐英雄/地图 |
 | `log_match_info()` | 从日志提取本局名单、分队、`matchId`、地图名与可确定的英雄线索 |
 | `load_live_match()` | 按 `matchId`（回退时间窗）读取并校验 `runtime\match_live.json`，返回 `subject -> {agent, team, ally}` |
-| `Bridge` | 管理 mitmdump（回环绑定、白名单解密、空闲端口自动回退、日志轮转）、cmd/sink 通信、30 请求并发查询与聚合；退出时 `taskkill /T /F` 清理进程树 |
-| `Bridge.query_all(subjects, progress, log_info, stop_flag)` | 缓存当前幕、并发拉取 10 人 30 个接口（失败单独重试、支持即时取消），优先抓包与精确 `matchId` 匹配，输出真实 K/D 与 KDA |
+| `Bridge` | 管理 mitmdump（回环绑定、白名单解密、空闲端口自动回退、日志轮转）、cmd/sink 通信、8 分钟玩家短期缓存、逐项重试与车队/重点标签聚合；退出时 `taskkill /T /F` 清理进程树 |
+| `Bridge.query_all(subjects, ..., force_refresh=False)` | 缓存当前幕与已查玩家、并发拉取新面孔接口（失败 2 轮精准补重、支持即时取消），优先抓包与精确 `matchId` 匹配，聚合同队 `partyId` 车队并生成重点标签 |
 | `WebApp` / `_acquire_single_instance()` | 单实例互斥锁、带会话代数与锁的防竞态状态机、按 `VacShell.exe` 子进程句柄判断退出（最小化不误杀） |
 | `ensure_runner()` | 冻结 exe 运行时把自身缓存到 `runner\` 目录，避免 exe 被移动/改名后子进程找不到文件（WinError 2） |
 
