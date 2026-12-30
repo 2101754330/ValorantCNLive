@@ -1,0 +1,1891 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ValorantCNLive —— 无畏契约国服「同局全员战绩」独立桌面程序.
+
+链路:
+  ShooterGame.log (国服)  --Subject-->  WeGame 助手页 in-page agent  --fetch-->  WeGame 战绩接口
+  (日志给 10 个 subject)              (mitmproxy 注入 /__agent.js)          (GetRoleInfo/GetBattleReport/GetRadarInfo/GetRecentBattles)
+
+用法:
+  双击 run.bat                      -> 打开桌面窗口（本机 Edge 的 app 模式窗口）
+  python ValorantCNLive.py --selftest   -> 无界面自检（开桥→等页面刷新→查询→打印→还原）
+  python ValorantCNLive.py --demo      -> 界面载入上次查询结果（不连数据源，用于看界面）
+"""
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import winreg
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+
+APP_TITLE = "ValorantCNLive · 无畏契约国服 同局全员战绩"
+FROZEN = bool(getattr(sys, "frozen", False))          # 打包成 exe 后为 True
+APP_DIR = Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", str(APP_DIR)))  # exe 内资源目录
+DATA_DIR = Path(os.environ.get("VACNL_HOME") or
+                ((os.environ.get("LOCALAPPDATA") or str(Path.home())) + os.sep + "ValorantCNLive"))
+RUNTIME_DIR = DATA_DIR / "runtime"
+CONF_DIR = DATA_DIR / "mitmconf"
+RUNNER_DIR = DATA_DIR / "runner"          # 稳定缓存的自身 exe 副本（供 --mitmdump 子进程使用）
+RUNNER_EXE = RUNNER_DIR / "ValorantCNLive.runner.exe"
+RUNNER_SHA = RUNNER_DIR / "runner.sha256"
+VENV_DIR = DATA_DIR / "venv"
+MITMDUMP = VENV_DIR / "Scripts" / "mitmdump.exe"
+ADDON_FILE = (RES_DIR / "bridge_addon.py") if FROZEN else (APP_DIR / "bridge_addon.py")
+CONFIG_FILE = DATA_DIR / "config.json"
+RESULT_FILE = DATA_DIR / "last_result.json"
+PROXY_PORT = 8080
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+HKCU = winreg.HKEY_CURRENT_USER
+INET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+CERT_ROOT_KEY = r"Software\Microsoft\SystemCertificates\Root\Certificates"
+
+SRC = "valorant_web"
+URL_VAL = "/api/v1/wegame.pallas.game.ValBattle/"
+URL_CAR = "/api/v1/wegame.web.val.ValCareerData/"
+URL_PXY = "/api/v1/wegame.pallas.game.ValProxy/"
+
+SUBJ_RE = re.compile(
+    r"Subject had empty display name\.\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+# 进入选人阶段（PREGAME）的日志标记：之后的 Subject 都属于这一局（选人阶段就写全了）
+PREGAME_RE = re.compile(r"Loopstate changed from \w+ to PREGAME")
+LOG_TS_RE = re.compile(r"^\[(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})")
+GAMENAME_RE = re.compile(r"GameName=([^,\r\n]*), TagLine=")
+SPAWN_RE = re.compile(r"Connection restored player=(.+?) (?:alive|managedDropOut)=")
+SPAWNED_RE = re.compile(r"spawned=([A-Za-z0-9]+)_PC_C")
+GETPLAYER_RE = re.compile(r"Pregame_GetPlayer[^\n]*?/players/([0-9a-fA-F-]{36})")
+CURCHAR_RE = re.compile(r"Current character:\s*(?:Default__)?([A-Za-z0-9]+)_PC_C")
+LOCK_RE = re.compile(r"Pregame_(?:Lock|Select)Character[^\n]*?/(?:lock|select)/([0-9a-fA-F-]{36})")
+
+# WeGame 助手 JS 里的段位表 (Tier -> 段位名)
+RANK_TABLE = [(27, "源能战魂"), (24, "神话"), (21, "超凡"), (18, "钻石"), (15, "铂金"),
+              (12, "黄金"), (9, "白银"), (6, "青铜"), (3, "黑铁")]
+
+# 英雄 UUID（WeGame 战绩里的 characterId）-> 国服中文名（valorant-api.com /v1/agents?language=zh-CN）
+AGENT_NAMES = {
+    "e370fa57-4757-3604-3648-499e1f642d3f": "盖可",
+    "dade69b4-4f5a-8528-247b-219e5a1facd6": "黑梦",
+    "5f8d3a7f-467b-97f3-062c-13acf203c006": "铁臂",
+    "cc8b64c8-4b25-4ff9-6e7f-37b4da43d235": "钢锁",
+    "b444168c-4e35-8076-db47-ef9bf368f384": "钛狐",
+    "f94c3b30-42be-e959-889c-5aa313dba261": "雷兹",
+    "22697a3d-45bf-8dd7-4fec-84a9e28c69d7": "尚勃勒",
+    "601dbbe7-43ce-be57-2a40-4abd24953621": "K/O",
+    "6f2a04ca-43e0-be17-7f36-b3908627744d": "斯凯",
+    "117ed9e3-49f3-6512-3ccf-0cada7e3823b": "零",
+    "320b2a48-4d9b-a075-30f1-1f93a9b638fa": "猎枭",
+    "7c8a4701-4de6-9355-b254-e09bc2a34b72": "迷核",
+    "1e58de9c-4950-5125-93e9-a0aee9f98746": "奇乐",
+    "95b78ed7-4637-86d9-7e41-71ba8c293152": "海神",
+    "efba5359-4016-a1e5-7626-b1ae76895940": "维斯",
+    "707eab51-4836-f488-046a-cda6bf494859": "蝰蛇",
+    "ddd5a15c-4fbe-42fa-3789-11a55ca5ee04": "遐思",
+    "eb93336a-449b-9c1b-0a54-a891f7921d69": "不死鸟",
+    "92eeef5d-43b5-1d4a-8d03-b3927a09034b": "禁灭",
+    "41fb69c1-4189-7b37-f117-bcaf1e96f1bf": "星礈",
+    "9f0d8ba9-4140-b941-57d3-a7ad57c6b417": "炼狱",
+    "0e38b510-41a8-5780-5e8f-568b2a4f2d6c": "壹决",
+    "1dbf2edd-4729-0984-3115-daa5eed44993": "暮蝶",
+    "bb2a4828-46eb-8cd1-e765-15848195d751": "霓虹",
+    "7f94d92c-4234-0a36-9646-3a87eb8b5c89": "夜露",
+    "df1cb487-4902-002e-5c17-d28e83e78588": "幻棱",
+    "569fdd95-4d10-43ab-ca70-79becc718b46": "贤者",
+    "a3bfb853-43b2-7238-a4f1-ad90e9e46bcc": "芮娜",
+    "8e253930-4c05-31dd-1b6c-968525494517": "幽影",
+    "add6443a-41bd-e414-f6ad-e58d267f4e95": "捷风",
+}
+# 日志里的英雄内部代号（xxx_PC_C）-> 中文名
+CODENAME_CN = {
+    "Aggrobot": "盖可", "BountyHunter": "黑梦", "Breach": "铁臂", "Cable": "钢锁", "Cashew": "钛狐",
+    "Clay": "雷兹", "Deadeye": "尚勃勒", "Grenadier": "K/O", "Guide": "斯凯", "Gumshoe": "零",
+    "Hunter": "猎枭", "Iris": "迷核", "Miks": "迷核", "Killjoy": "奇乐", "Mage": "海神",
+    "Nox": "维斯", "Pandemic": "蝰蛇", "Paprika": "遐思", "Hush": "遐思", "Phoenix": "不死鸟",
+    "Pine": "禁灭", "Rift": "星礈", "Sarge": "炼狱", "Sequoia": "壹决", "Smonk": "暮蝶",
+    "Sprinter": "霓虹", "Stealth": "夜露", "Terra": "幻棱", "Thorne": "贤者", "Vampire": "芮娜",
+    "Wraith": "幽影", "Wushu": "捷风",
+}
+AGENT_CN_SET = set(AGENT_NAMES.values()) | set(CODENAME_CN.values())
+
+
+def rank_label(t):
+    try:
+        t = int(t or 0)
+    except Exception:
+        t = 0
+    if t < 3:
+        return "未定级"
+    for base, name in RANK_TABLE:
+        if t >= base:
+            if base == 27:
+                return name
+            return "%s%d" % (name, t - base + 1)
+    return "未定级"
+
+
+# --------------------------------------------------------------------------- config
+def cfg_load():
+    try:
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def cfg_save(c):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(c, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, CONFIG_FILE)
+
+
+DEFAULT_LOGS = [
+    Path(r"E:\Tencent Games\VALORANT\live\ShooterGame\Saved\Logs\ShooterGame.log"),
+    Path(r"D:\Tencent Games\VALORANT\live\ShooterGame\Saved\Logs\ShooterGame.log"),
+    Path(r"C:\Tencent Games\VALORANT\live\ShooterGame\Saved\Logs\ShooterGame.log"),
+]
+
+
+def detect_log_path():
+    p = cfg_load().get("log_path")
+    if p and Path(p).exists():
+        return Path(p)
+    for p in DEFAULT_LOGS:
+        if p.exists():
+            return p
+    import string
+    tail = "live/ShooterGame/Saved/Logs/ShooterGame.log"
+    rels = ("Tencent Games/VALORANT", "WeGameApps/VALORANT", "VALORANT", "Games/VALORANT",
+            "Program Files/VALORANT", "Program Files (x86)/VALORANT")
+    for d in string.ascii_uppercase[2:]:          # C..Z
+        root = Path(d + ":/")
+        try:
+            if not root.exists():
+                continue
+        except Exception:
+            continue
+        for rel in rels:
+            try:
+                cand = root / rel / tail
+                if cand.exists():
+                    return cand
+            except Exception:
+                pass
+        for pat in ("*/VALORANT/" + tail, "*/*/VALORANT/" + tail, "*/*/*/VALORANT/" + tail):
+            try:
+                hits = list(root.glob(pat))
+            except Exception:
+                hits = []
+            if hits:
+                return hits[0]
+    return DEFAULT_LOGS[0]
+
+
+def recent_subjects(log_path, n=10):
+    """当前这一局的 subject 名单（含对手）。
+
+    优先用日志里最近一次「Loopstate changed from MENUS to PREGAME」（进入选人阶段）作边界：
+    实测选人阶段先写入 4 个队友，约 1 分钟后写入 5 个对手（都发生在进游戏之前）；
+    自己（登录时写过一次）不在边界之后，由 query_all 里用 GetRoleInfo 补在最前面。
+    没有选人记录时（训练场/旧日志）退回：取文件末尾最近 n 个不重复的 subject。
+    """
+    try:
+        txt = Path(log_path).read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return []
+    m = None
+    for mm in PREGAME_RE.finditer(txt):
+        m = mm
+    if m is not None:
+        subs = []
+        for sm in SUBJ_RE.finditer(txt, m.end()):
+            s = sm.group(1).lower()
+            if s not in subs:
+                subs.append(s)
+        if subs:
+            return subs[:n]
+    subs = [x.lower() for x in SUBJ_RE.findall(txt)]
+    seen = []
+    for s in reversed(subs):
+        if s not in seen:
+            seen.append(s)
+        if len(seen) >= n:
+            break
+    return list(reversed(seen))
+
+
+def log_match_info(log_path, n=10):
+    """当前这一局名单 + 从日志里能直接看出的「本局英雄」线索。
+
+    日志里英雄信息的三个来源（只有 WeGame 查不到本局战绩时才用）：
+      1. 选人/开局后 DisplayNameManager 会给部分玩家把显示名刷成英雄名（如 GameName=捷风），
+         紧随在该玩家的 Subject 日志之后，按顺序归属到最近的 Subject；
+      2. 对局中的 "[ReconnectSpectate] Connection restored player=<显示名> ... spawned=<代号>_PC_C_xxx"，
+         把显示名对应到英雄代号（显示名与 WeGame 昵称一致，如「厉沧澜」）；
+      3. 自己锁定的英雄（Pregame_SelectCharacter/LockCharacter URL 里的英雄 UUID 或 Current character）。
+    返回 dict：subjects / pregame_local / by_subject / spawn_by_name / self_subject / self_agent。
+    """
+    info = {"subjects": [], "pregame_local": "", "by_subject": {}, "spawn_by_name": {},
+            "self_subject": "", "self_agent": ""}
+    try:
+        txt = Path(log_path).read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return info
+    m = None
+    for mm in PREGAME_RE.finditer(txt):
+        m = mm
+    if m is not None:
+        ls = txt.rfind("\n", 0, m.start()) + 1
+        le = txt.find("\n", m.end())
+        line = txt[ls:le if le >= 0 else len(txt)]
+        tm = LOG_TS_RE.match(line)
+        if tm:
+            try:
+                dt = datetime(int(tm.group(1)), int(tm.group(2)), int(tm.group(3)),
+                              int(tm.group(4)), int(tm.group(5)), int(tm.group(6))) + timedelta(hours=8)
+                info["pregame_local"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+        seg = txt[m.end():]
+        subs = []
+        for sm in SUBJ_RE.finditer(seg):
+            s = sm.group(1).lower()
+            if s not in subs:
+                subs.append(s)
+                if len(subs) >= n:
+                    break
+        info["subjects"] = subs
+    else:
+        subs = [x.lower() for x in SUBJ_RE.findall(txt)]
+        seen = []
+        for s in reversed(subs):
+            if s not in seen:
+                seen.append(s)
+            if len(seen) >= n:
+                break
+        info["subjects"] = list(reversed(seen))
+        seg = txt
+
+    gm2 = None
+    for gm2 in GETPLAYER_RE.finditer(txt):
+        pass
+    if gm2 is not None:
+        info["self_subject"] = gm2.group(1).lower()
+
+    lm = None
+    for lm in LOCK_RE.finditer(seg):
+        pass
+    if lm is not None:
+        info["self_agent"] = AGENT_NAMES.get(lm.group(1).lower(), "")
+    if not info["self_agent"]:
+        cm = None
+        for cm in CURCHAR_RE.finditer(seg):
+            pass
+        if cm is not None:
+            info["self_agent"] = CODENAME_CN.get(cm.group(1), "")
+
+    subs_set = set(info["subjects"])
+    last_subj = ""
+    by_subject = {}
+    spawn_by_name = {}
+    for line in seg.splitlines():
+        sm = SUBJ_RE.search(line)
+        if sm:
+            last_subj = sm.group(1).lower()
+            continue
+        gm = GAMENAME_RE.search(line)
+        if gm:
+            if last_subj in subs_set:
+                nm = gm.group(1).strip()
+                if nm in AGENT_CN_SET:
+                    by_subject[last_subj] = nm
+            continue
+        if "Connection restored player=" in line:
+            pm = SPAWN_RE.search(line)
+            sp = SPAWNED_RE.search(line)
+            if pm and sp:
+                cn = CODENAME_CN.get(sp.group(1))
+                nm = pm.group(1).strip().lower()
+                if cn and nm:
+                    spawn_by_name[nm] = cn
+    info["by_subject"] = by_subject
+    info["spawn_by_name"] = spawn_by_name
+    return info
+
+
+# --------------------------------------------------------------------------- registry helpers
+def _reg_open(key_path, access=winreg.KEY_ALL_ACCESS):
+    return winreg.OpenKey(HKCU, key_path, 0, access)
+
+
+def _reg_query(name, default=None):
+    try:
+        with _reg_open(INET_KEY, winreg.KEY_READ) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except Exception:
+        return default
+
+
+def _reg_set(name, kind, value):
+    with _reg_open(INET_KEY) as k:
+        winreg.SetValueEx(k, name, 0, kind, value)
+
+
+def _reg_delete(name):
+    try:
+        with _reg_open(INET_KEY) as k:
+            winreg.DeleteValue(k, name)
+    except Exception:
+        pass
+
+
+def _reg_del_tree(sub):
+    try:
+        with _reg_open(sub) as k:
+            while True:
+                try:
+                    child = winreg.EnumKey(k, 0)
+                except OSError:
+                    break
+                _reg_del_tree(sub + "\\" + child)
+    except Exception:
+        pass
+    try:
+        winreg.DeleteKey(HKCU, sub)
+    except Exception:
+        pass
+
+
+def _wininet_refresh():
+    try:
+        ctypes.windll.wininet.InternetSetOptionW(None, 39, None, 0)  # SETTINGS_CHANGED
+        ctypes.windll.wininet.InternetSetOptionW(None, 37, None, 0)  # REFRESH
+    except Exception:
+        pass
+
+
+def _sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_runner():
+    """把当前 exe 复制一份到 %LOCALAPPDATA%\\ValorantCNLive\\runner\\。
+
+    打包成单文件 exe 后，数据桥的 --mitmdump 子进程默认直接启动 sys.executable。
+    但 exe 运行期间如果被移动、重命名或被安全软件隔离，原路径就消失了，
+    子进程会报 [WinError 2] 系统找不到指定的文件。启动时先缓存一份到固定位置，
+    之后始终用缓存副本拉起子进程，原 exe 怎么移动都不受影响。
+    """
+    if not FROZEN:
+        return None
+    src = Path(sys.executable)
+    try:
+        RUNNER_DIR.mkdir(parents=True, exist_ok=True)
+        src_ok = src.exists()
+        src_sha = _sha256_file(src) if src_ok else None
+        if src_ok and RUNNER_EXE.exists():
+            try:
+                if (RUNNER_EXE.stat().st_size == src.stat().st_size and
+                        RUNNER_SHA.read_text(encoding="ascii").strip() == src_sha):
+                    return RUNNER_EXE
+            except Exception:
+                pass
+        if not src_ok:
+            # 原 exe 已经不在（启动前就被移走/隔离），只能用旧缓存（若恰好同版本）
+            return RUNNER_EXE if RUNNER_EXE.exists() else None
+        tmp = RUNNER_DIR / ("runner.%d.tmp" % os.getpid())
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, RUNNER_EXE)
+        try:
+            RUNNER_SHA.write_text(src_sha, encoding="ascii")
+        except Exception:
+            pass
+        return RUNNER_EXE
+    except Exception:
+        try:
+            return RUNNER_EXE if RUNNER_EXE.exists() else None
+        except Exception:
+            return None
+
+
+# --------------------------------------------------------------------------- bridge
+class Bridge:
+    """管理 mitmproxy + 系统代理 + CA 证书 + 与页面内 JS agent 的通信。"""
+
+    def __init__(self, log=print):
+        self.log = log
+        self.proc = None
+        self._sink_pos = 0
+        self._sink_buf = b""
+        self.state = "idle"   # idle | waiting | connected
+        for d in (DATA_DIR, RUNTIME_DIR, CONF_DIR):
+            d.mkdir(parents=True, exist_ok=True)
+
+    # ---- leftover cleanup (crash recovery) ----
+    def cleanup_leftover(self):
+        c = cfg_load()
+        if c.get("proxy_snapshot"):
+            self.restore_proxy()
+            self.log("已恢复上次残留的系统代理设置")
+        self.remove_ca()
+        if self._port_open():
+            self._kill_port_owner()
+
+    # ---- mitmproxy ----
+    def _port_open(self):
+        try:
+            with socket.create_connection(("127.0.0.1", PROXY_PORT), 0.25):
+                return True
+        except Exception:
+            return False
+
+    def _kill_port_owner(self):
+        try:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "(Get-NetTCPConnection -State Listen -LocalPort %d | Select-Object -First 1).OwningProcess" % PROXY_PORT],
+                                 capture_output=True, text=True, creationflags=NO_WINDOW).stdout.strip()
+            if out.isdigit():
+                subprocess.run(["taskkill", "/PID", out, "/F"], capture_output=True, creationflags=NO_WINDOW)
+        except Exception:
+            pass
+
+    def start_mitm(self):
+        if not FROZEN and not MITMDUMP.exists():
+            raise RuntimeError("未安装运行环境，请先双击 install.bat（需要联网，约 1 分钟）")
+        if not ADDON_FILE.exists():
+            raise RuntimeError("缺少 bridge_addon.py（应与本程序同目录）")
+        if self._port_open():
+            self._kill_port_owner()
+            time.sleep(1.0)
+        try:
+            (RUNTIME_DIR / "sink.jsonl").write_bytes(b"")
+            (RUNTIME_DIR / "cmd.json").write_text("null", encoding="utf-8")
+            if (RUNTIME_DIR / "agent_seen.txt").exists():
+                (RUNTIME_DIR / "agent_seen.txt").unlink()
+        except Exception:
+            pass
+        self._sink_pos = 0
+        self._sink_buf = b""
+        env = os.environ.copy()
+        env["VACNL_DATA_DIR"] = str(RUNTIME_DIR)
+        env["VACNL_MITM_LOG"] = str(DATA_DIR / "mitm.out.log")
+        out = open(DATA_DIR / "mitm.out.log", "ab")
+        err = open(DATA_DIR / "mitm.err.log", "ab")
+        common = ["-p", str(PROXY_PORT), "--set", "confdir=%s" % CONF_DIR,
+                  "-s", str(ADDON_FILE), "--set", "connection_strategy=lazy"]
+        if FROZEN:
+            # 同一个 exe 以 --mitmdump 模式再起一个子进程来跑 mitmproxy；
+            # 优先用启动时缓存好的副本（原 exe 被移动/删除也能正常拉起）
+            runner = ensure_runner()
+            exe_for_child = str(runner) if runner is not None else sys.executable
+            args = [exe_for_child, "--mitmdump"] + common
+        else:
+            args = [str(MITMDUMP)] + common
+        try:
+            self.proc = subprocess.Popen(args, env=env, stdout=out, stderr=err,
+                                         creationflags=NO_WINDOW if os.name == "nt" else 0)
+        except OSError as e:
+            if FROZEN and args[0] != sys.executable and Path(sys.executable).exists():
+                # 缓存副本启动失败时退回原 exe 路径
+                args[0] = sys.executable
+                self.proc = subprocess.Popen(args, env=env, stdout=out, stderr=err,
+                                             creationflags=NO_WINDOW if os.name == "nt" else 0)
+            else:
+                raise RuntimeError("启动数据桥失败（%s）。程序文件可能被移动或删除，请重新打开程序。" % e)
+        t0 = time.time()
+        while time.time() - t0 < 25:
+            if self.proc.poll() is not None:
+                raise RuntimeError("mitmdump 启动失败，详见 %s" % (DATA_DIR / "mitm.err.log"))
+            if self._port_open():
+                break
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("mitmdump 端口未就绪")
+        # 等 CA 文件生成
+        t0 = time.time()
+        while time.time() - t0 < 10 and not (CONF_DIR / "mitmproxy-ca-cert.cer").exists():
+            time.sleep(0.3)
+        self.log("代理桥已启动 (127.0.0.1:%d)" % PROXY_PORT)
+
+    # ---- CA cert ----
+    def _ca_thumb(self):
+        pem = (CONF_DIR / "mitmproxy-ca-cert.pem").read_text(encoding="ascii", errors="ignore")
+        b64 = "".join(l.strip() for l in pem.splitlines() if l.strip() and not l.startswith("-----"))
+        return hashlib.sha1(base64.b64decode(b64)).hexdigest().upper()
+
+    def install_ca(self):
+        cer = CONF_DIR / "mitmproxy-ca-cert.cer"
+        subprocess.run(["certutil.exe", "-user", "-addstore", "Root", str(cer)],
+                       capture_output=True, creationflags=NO_WINDOW)
+
+    def remove_ca(self):
+        try:
+            thumb = self._ca_thumb()
+        except Exception:
+            return
+        _reg_del_tree(CERT_ROOT_KEY + "\\" + thumb)
+
+    # ---- system proxy ----
+    def set_proxy_on(self):
+        c = cfg_load()
+        if not c.get("proxy_snapshot"):
+            c["proxy_snapshot"] = {
+                "ProxyEnable": _reg_query("ProxyEnable", 0),
+                "ProxyServer": _reg_query("ProxyServer", None),
+                "ProxyOverride": _reg_query("ProxyOverride", None),
+                "AutoConfigURL": _reg_query("AutoConfigURL", None),
+            }
+            cfg_save(c)
+        _reg_set("ProxyEnable", winreg.REG_DWORD, 1)
+        _reg_set("ProxyServer", winreg.REG_SZ, "127.0.0.1:%d" % PROXY_PORT)
+        _reg_set("ProxyOverride", winreg.REG_SZ,
+                 "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;"
+                 "172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;"
+                 "172.30.*;172.31.*;192.168.*;<local>")
+        _wininet_refresh()
+        self.log("系统代理已指向 127.0.0.1:%d（退出/断开时自动还原）" % PROXY_PORT)
+
+    def restore_proxy(self):
+        c = cfg_load()
+        snap = c.pop("proxy_snapshot", None)
+        if not snap:
+            return
+        _reg_set("ProxyEnable", winreg.REG_DWORD, int(snap.get("ProxyEnable") or 0))
+        for name, kind in (("ProxyServer", winreg.REG_SZ), ("ProxyOverride", winreg.REG_SZ),
+                           ("AutoConfigURL", winreg.REG_SZ)):
+            v = snap.get(name)
+            if v is None:
+                _reg_delete(name)
+            else:
+                _reg_set(name, kind, v)
+        cfg_save(c)
+        _wininet_refresh()
+        self.log("系统代理已还原")
+
+    # ---- agent handshake ----
+    def wait_agent(self, since, timeout=300, stop_flag=None):
+        """等到页面里的 /__agent.js 开始轮询（agent_seen.txt 被刷新且比 since 新）。"""
+        seen = RUNTIME_DIR / "agent_seen.txt"
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if stop_flag is not None and stop_flag():
+                return False
+            try:
+                if seen.exists() and seen.stat().st_mtime > since:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.4)
+        return False
+
+    # ---- in-page batch call ----
+    def batch(self, items, timeout=90):
+        rid = uuid.uuid4().hex[:10]
+        cmd = {"id": rid, "type": "batch", "items": items}
+        tmp = RUNTIME_DIR / "cmd.json.tmp"
+        tmp.write_text(json.dumps(cmd, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, RUNTIME_DIR / "cmd.json")
+        sink = RUNTIME_DIR / "sink.jsonl"
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                if sink.exists():
+                    with open(sink, "rb") as f:
+                        f.seek(self._sink_pos)
+                        data = f.read()
+                    if data:
+                        self._sink_pos += len(data)
+                        self._sink_buf += data
+                        while b"\n" in self._sink_buf:
+                            line, self._sink_buf = self._sink_buf.split(b"\n", 1)
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                o = json.loads(line)
+                            except Exception:
+                                continue
+                            if o.get("id") == rid:
+                                return o
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return None
+
+    def call(self, url, body, timeout=30):
+        r = self.batch([{"url": url, "body": body}], timeout=timeout)
+        if not r or not r.get("results"):
+            return None
+        try:
+            return json.loads(r["results"][0].get("text") or "{}")
+        except Exception:
+            return None
+
+    # ---- 本局英雄：从各玩家近期对局里找出「这一局」 ----
+    @staticmethod
+    def _battle_key(b, pregame_local):
+        """给一条近期战绩生成「是否属于本局」的标识：同局所有玩家的 dtEventTime 完全相同。"""
+        t = (b.get("dtEventTime") or "").strip()
+        done = b.get("isCompleted")
+        live = done is False or done == 0 or str(done).lower() in ("0", "false")
+        if not t:
+            return "__live__" if live else ""
+        if pregame_local and t < pregame_local:
+            return ""          # 结束时间早于本局选人开始 -> 是上一局
+        return t
+
+    @classmethod
+    def _pick_match_key(cls, raw_battles, pregame_local):
+        cnt = {}
+        for bs in raw_battles:
+            seen = set()
+            for b in bs:
+                key = cls._battle_key(b, pregame_local)
+                if key and key not in seen:
+                    seen.add(key)
+                    cnt[key] = cnt.get(key, 0) + 1
+        if not cnt:
+            return None
+        key = max(cnt, key=lambda k: cnt[k])
+        if cnt[key] < 3:       # 至少 3 名玩家都有这局才认定为「本局」
+            return None
+        return key
+
+    # ---- high level query ----
+    def query_all(self, subjects, progress=None, log_info=None):
+        def pr(m):
+            if progress:
+                progress(m)
+        base = self.call(URL_PXY + "GetSeasons", {"from_src": SRC}) or {}
+        sid = base.get("current_chapter_id")
+        season_name = ""
+        for s in base.get("seasons", []):
+            if s.get("current") == 1:
+                season_name = s.get("name", "")
+        if not sid:
+            season_name = ""
+        me = self.call(URL_VAL + "GetRoleInfo", {"from_src": SRC}) or {}
+        my_subject = (me.get("role_info") or {}).get("subject", "")
+        # 选人阶段边界之后的名单不含“自己”（自己的 subject 只在登录时写过），补在最前面
+        subjects = [x for x in subjects if x]
+        if my_subject and my_subject not in subjects:
+            subjects = [my_subject] + subjects
+        pr("当前幕: %s (%s)" % (season_name or "?", sid))
+
+        items = []
+        for s in subjects:
+            items.append({"url": URL_VAL + "GetRoleInfo", "body": {"from_src": SRC, "subject": s}})
+            items.append({"url": URL_VAL + "GetBattleReport",
+                          "body": {"sid": sid, "queueID": "255", "subject": s, "from_src": SRC}})
+            items.append({"url": URL_CAR + "GetRadarInfo",
+                          "body": {"target_subject": s, "sid": sid, "queue_id": "255", "from_src": SRC}})
+            items.append({"url": URL_VAL + "GetRecentBattles", "body": {"from_src": SRC, "subject": s}})
+        r = self.batch(items, timeout=120)
+        if not r or not r.get("results"):
+            raise RuntimeError("WeGame 页面没有响应（agent 可能已失效，请重新连接并刷新 WeGame 页面）")
+        res = r["results"]
+
+        def jget(i):
+            try:
+                return json.loads(res[i].get("text") or "{}")
+            except Exception:
+                return {}
+
+        players = []
+        raw_battles = []
+        uuid2name = dict(AGENT_NAMES)
+        for k, s in enumerate(subjects):
+            role = (jget(4 * k).get("role_info") or {})
+            rep = (jget(4 * k + 1).get("season") or {})
+            radar = jget(4 * k + 2)
+            recent = jget(4 * k + 3)
+            st = rep.get("stats") or {}
+            ov = rep.get("overview") or {}
+            char_stats = rep.get("characterStats") or []
+            for c in char_stats:
+                cid = (c.get("characterId") or "").lower()
+                cnm = c.get("name") or ""
+                if cid and cnm:
+                    uuid2name[cid] = cnm
+            agents = []
+            for c in char_stats[:5]:
+                agents.append({"name": c.get("name") or "", "games": c.get("gamenum") or "0",
+                               "win_rate": c.get("win_rate") or 0, "kda": c.get("kda") or 0,
+                               "acs": c.get("scoreAvg") or 0})
+            raw = recent.get("battles") or []
+            raw_battles.append(raw)
+            battles = []
+            for b in raw[:10]:
+                battles.append({
+                    "time": b.get("dtEventTime", ""), "map": (b.get("mapId") or "").split("/")[-1],
+                    "k": b.get("statsKills"), "d": b.get("statsDeaths"), "a": b.get("statsAssists"),
+                    "score": b.get("statsScore"), "rounds": b.get("roundsPlayed"),
+                    "won": b.get("wonMatch"), "tier": b.get("competitiveTier"),
+                    "queue": b.get("queueId"), "agent": b.get("characterId", ""), "agent_name": "",
+                })
+            players.append({
+                "subject": s, "self": s == my_subject,
+                "name": role.get("name") or "未知玩家#?",
+                "level": role.get("level"),
+                "tier": ov.get("itier_rank") or 0, "tier_label": rank_label(ov.get("itier_rank") or 0),
+                "max_tier": ov.get("max_itier_rank") or 0,
+                "max_tier_label": rank_label(ov.get("max_itier_rank") or 0),
+                "games": st.get("gamenum") or 0, "winrate": st.get("winrate") or 0,
+                "kd": st.get("statsKda") or 0, "acs": st.get("scoreAvg") or 0,
+                "hs": ov.get("head_shot_rate") or 0,
+                "adr": radar.get("round_average_hurt") or 0,
+                "radar_kd": radar.get("kda") or 0,
+                "kills": st.get("statsKills") or 0, "deaths": st.get("statsDeaths") or 0,
+                "assists": st.get("statsAssists") or 0,
+                "agents": agents, "recent": battles, "team": 0 if k < 5 else 1,
+            })
+        # 近期对局里顺便补上英雄名（后续「本局英雄」和详情里都能用）
+        for p in players:
+            for b in p.get("recent") or []:
+                cid = (b.get("agent") or "").lower()
+                if cid:
+                    b["agent_name"] = uuid2name.get(cid, "")
+
+        # ---- 本局英雄 ----
+        # 1) 首选 WeGame 近期战绩：同局 10 人的结束时间 dtEventTime 完全一致，
+        #    在所有人的近期战绩里找人数最多的那个时间点，并且不能早于本局选人开始时间；
+        # 2) 查不到（对局还没结算完/有人之后又打了好几场）就退回日志里能确定的线索；
+        # 3) 都没有就留空，不拿「常用特工」冒充。
+        linfo = log_info or {}
+        pregame_local = linfo.get("pregame_local") or ""
+        hints = linfo.get("by_subject") or {}
+        spawn_map = linfo.get("spawn_by_name") or {}
+        cur_key = self._pick_match_key(raw_battles, pregame_local)
+        for k, p in enumerate(players):
+            m = None
+            if cur_key is not None:
+                for b in raw_battles[k]:
+                    if self._battle_key(b, pregame_local) != cur_key:
+                        continue
+                    cid = (b.get("characterId") or "").lower()
+                    an = uuid2name.get(cid, "")
+                    if an:
+                        m = {"agent": an, "k": b.get("statsKills"), "d": b.get("statsDeaths"),
+                             "a": b.get("statsAssists"), "won": 1 if b.get("wonMatch") else 0,
+                             "rounds": b.get("roundsPlayed"), "rounds_won": b.get("roundsWon"),
+                             "map": (b.get("mapId") or "").split("/")[-1],
+                             "time": b.get("dtEventTime") or ""}
+                    break
+            if m:
+                p["match"] = m
+                p["agent_now"] = m["agent"]
+                p["agent_src"] = "match"
+                continue
+            an = hints.get(p["subject"]) or ""
+            if not an:
+                base_name = (p.get("name") or "").split("#")[0].strip().lower()
+                an = spawn_map.get(base_name, "")
+            if not an and p.get("self") and linfo.get("self_subject") and linfo.get("self_subject") == p["subject"]:
+                an = linfo.get("self_agent") or ""
+            p["agent_now"] = an
+            p["agent_src"] = "log" if an else ""
+
+        # 前 5 个 subject 是我方（自己 + 4 名队友），后 5 个是对手；
+        # 蓝方在前、红方在后，队内自己排第一、其余按 ACS 降序
+        players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
+        return {"sid": sid, "season_name": season_name, "self_subject": my_subject,
+                "fetched_at": time.time(), "players": players}
+
+    # ---- stop ----
+    def stop(self):
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+        try:
+            self.restore_proxy()
+        finally:
+            self.remove_ca()
+        self.state = "idle"
+
+
+# --------------------------------------------------------------------------- selftest
+def selftest():
+    b = Bridge(log=lambda m: print("[bridge]", m, flush=True))
+    b.cleanup_leftover()
+    log_path = detect_log_path()
+    print("log:", log_path, flush=True)
+    try:
+        b.start_mitm()
+        b.install_ca()
+        since = time.time() - 2
+        b.set_proxy_on()
+        print(">>> 等待 WeGame 页面刷新（请点 WeGame 无畏契约页左上角刷新按钮）...", flush=True)
+        ok = b.wait_agent(since, timeout=150)
+        print("agent ready:", ok, flush=True)
+        if not ok:
+            return 2
+        linfo = log_match_info(log_path)
+        subs = linfo["subjects"]
+        print("subjects:", len(subs), flush=True)
+        data = b.query_all(subs, progress=lambda m: print("  .", m, flush=True), log_info=linfo)
+        RESULT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        print("\n== 同局全员战绩 ==", flush=True)
+        print("%-28s %4s %8s %5s %6s %5s %6s %6s %6s" % ("玩家", "等级", "段位", "场次", "胜率", "KD", "ACS", "爆头率", "回合均伤"))
+        for p in data["players"]:
+            print("%-28s %4s %8s %5s %6.1f %5.2f %6.1f %5.1f%% %6.1f" % (
+                p["name"] + ("(自己)" if p["self"] else ""), p["level"], p["tier_label"], p["games"],
+                (p["winrate"] or 0) * 100, p["kd"], p["acs"], (p["hs"] or 0) * 100, p["adr"]), flush=True)
+        return 0
+    finally:
+        b.stop()
+        print("stopped & restored", flush=True)
+
+
+# --------------------------------------------------------------------------- 界面 (本地 HTTP + Edge app 模式窗口)
+HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light">
+<title>同局全员战绩</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImEiIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMyMjI5MzYiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwYjBlMTQiLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCBpZD0iYiIgeDE9IjQ2IiB5MT0iNjIiIHgyPSIxMjgiIHkyPSIxOTYiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM2OGE4ZmYiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMyNTYzZWIiLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCBpZD0iYyIgeDE9IjEyOCIgeTE9IjEzOCIgeDI9IjIxMCIgeTI9IjYyIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjZTAzYzQ2Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZmY3ZTc0Ii8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3QgeD0iMiIgeT0iMiIgd2lkdGg9IjI1MiIgaGVpZ2h0PSIyNTIiIHJ4PSI1NSIgZmlsbD0idXJsKCNhKSIvPjxwb2x5Z29uIHBvaW50cz0iNDYsNjIgOTIsNjIgMTI4LDEzOCAxMjgsMTk2IDEwNiwxOTYiIGZpbGw9InVybCgjYikiLz48cG9seWdvbiBwb2ludHM9IjEyOCwxMzggMTY0LDYyIDIxMCw2MiAxNTAsMTk2IDEyOCwxOTYiIGZpbGw9InVybCgjYykiLz48cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iMjQ4IiBoZWlnaHQ9IjI0OCIgcng9IjUzIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS1vcGFjaXR5PSIuMTQiIHN0cm9rZS13aWR0aD0iMiIvPjwvc3ZnPg==">
+<style>
+:root{
+  --bg:#f1f2f5; --paper:#ffffff; --paper2:#f6f7f9;
+  --ink:#131822; --ink2:#4c5666; --ink3:#8791a1;
+  --line:#e6e9ee; --line2:#d9dde4;
+  --brand:#ff4655; --brand-d:#ee3a4a;
+  --blue:#2563eb; --blue-d:#1d4ed8; --blue-soft:rgba(37,99,235,.062); --blue-line:rgba(37,99,235,.30); --blue-ring:rgba(37,99,235,.46);
+  --red:#e5484d; --red-d:#c92a2f; --red-soft:rgba(229,72,77,.058); --red-line:rgba(229,72,77,.30); --red-ring:rgba(229,72,77,.44);
+  --green:#16a34a; --green-d:#15803d; --amber:#d97706;
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --num:"Bahnschrift","DIN Alternate","Segoe UI Variable Display","Segoe UI",sans-serif;
+  --mono:ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Consolas,monospace;
+  --shadow:0 1px 2px rgba(16,24,40,.04),0 12px 30px -20px rgba(16,24,40,.28);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;min-height:100vh;color:var(--ink);font:13px/1.5 var(--sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  background:
+    radial-gradient(760px 380px at 0% -6%, rgba(37,99,235,.085), transparent 62%),
+    radial-gradient(760px 380px at 100% 2%, rgba(229,72,77,.075), transparent 62%),
+    var(--bg);
+  background-attachment:fixed;}
+body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background-image:radial-gradient(rgba(15,23,42,.05) 1px, transparent 1.3px);background-size:22px 22px;
+  -webkit-mask-image:linear-gradient(180deg,#000 0%,rgba(0,0,0,.35) 45%,transparent 80%);mask-image:linear-gradient(180deg,#000 0%,rgba(0,0,0,.35) 45%,transparent 80%)}
+body>*{position:relative;z-index:1}
+::selection{background:rgba(37,99,235,.16)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:rgba(15,23,42,.18);border-radius:8px;border:3px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(15,23,42,.30);border:3px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+.hidden{display:none !important}
+
+/* ---------- header ---------- */
+header{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:10px;height:52px;padding:0 10px 0 16px;
+  background:linear-gradient(180deg,rgba(255,255,255,.86),rgba(255,255,255,.74));backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);
+  border-bottom:1px solid rgba(15,23,42,.075);-webkit-user-select:none;user-select:none;
+  transition:background .2s ease,box-shadow .2s ease}
+header.scrolled{background:linear-gradient(180deg,rgba(255,255,255,.94),rgba(255,255,255,.86));box-shadow:0 12px 26px -22px rgba(16,24,40,.5)}
+.brand{display:flex;align-items:center;gap:9px;min-width:0;flex:none}
+.logo{width:27px;height:27px;display:block;flex:none;border-radius:8px;
+  box-shadow:0 4px 10px -3px rgba(15,23,42,.38),0 1px 2px rgba(15,23,42,.2)}
+.wordmark{font-size:16.5px;font-weight:700;letter-spacing:.005em;line-height:1;color:#111826;white-space:nowrap}
+.actions{margin-left:auto;display:flex;align-items:center;gap:7px;flex-wrap:nowrap}
+.wctl{display:flex;align-items:center;gap:1px;margin-left:2px;padding-left:8px;border-left:1px solid rgba(15,23,42,.09);flex:none}
+.wbtn{width:30px;height:30px;padding:0;border:none;border-radius:8px;background:transparent;box-shadow:none;color:#6f7a8a;
+  display:inline-flex;align-items:center;justify-content:center;transition:background .14s ease,color .14s ease}
+.wbtn svg{width:15px;height:15px;display:block}
+.wbtn:hover:not(:disabled){background:rgba(15,23,42,.065);border-color:transparent;color:#131822}
+.wbtn.close:hover:not(:disabled){background:#fde7e6;color:#d92534}
+.wbtn:active:not(:disabled){transform:none}
+
+button{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  background:#fff;color:#232b38;border:1px solid var(--line2);border-radius:10px;padding:7px 13px;
+  font:600 12.5px/1.3 var(--sans);letter-spacing:.01em;cursor:pointer;white-space:nowrap;
+  box-shadow:0 1px 2px rgba(16,24,40,.05);
+  transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,transform .09s ease,opacity .15s ease}
+button:hover:not(:disabled){background:#f6f7fa;border-color:#c4cbd6}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.45;cursor:default;box-shadow:none}
+button:focus-visible{outline:2px solid rgba(37,99,235,.55);outline-offset:2px}
+button.primary{background:linear-gradient(180deg,#ff5a67 0%,#ee3a4a 100%);border-color:#d92e3e;color:#fff;
+  box-shadow:0 8px 16px -8px rgba(238,58,74,.7),inset 0 1px 0 rgba(255,255,255,.28)}
+button.primary:hover:not(:disabled){background:linear-gradient(180deg,#ff6572 0%,#f24353 100%);border-color:#d92e3e}
+button.ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--ink2)}
+button.ghost:hover:not(:disabled){background:rgba(15,23,42,.055);border-color:transparent;color:var(--ink)}
+
+.pill{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:600;letter-spacing:.01em;
+  background:#f3f4f6;color:#6b7280;border:1px solid #e5e7eb;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;flex:none}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.pill.ok{color:#15803d;background:#ecfdf3;border-color:#bbebcd}
+.pill.warn{color:#b45309;background:#fff7e6;border-color:#f5dca6}
+.pill.warn::before{animation:blink 1.6s ease-in-out infinite}
+.pill.err{color:#b91c1c;background:#fef2f2;border-color:#f6c9c9}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}
+
+/* ---------- banner / gamebar ---------- */
+#banner{margin:12px 22px 0;padding:9px 13px;border-radius:12px;font-size:12.5px;line-height:1.5;color:#875600;background:#fff8e8;border:1px solid #f3ddb0;
+  display:flex;align-items:center;gap:9px;box-shadow:0 1px 2px rgba(16,24,40,.03)}
+#banner::before{content:"";width:7px;height:7px;border-radius:50%;background:#e2a32c;flex:none;box-shadow:0 0 0 3px rgba(226,163,44,.18)}
+#banner b{color:#6a4400;font-weight:700}
+.gamebar{display:flex;align-items:center;gap:10px;margin:12px 22px 0;padding:6px 7px 6px 13px;background:var(--paper);border:1px solid var(--line);border-radius:13px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.gb-tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap}
+.gb-tag::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 3px rgba(255,70,85,.16)}
+.gb-sep{width:1px;height:14px;background:var(--line2);flex:none}
+#meta{flex:1;min-width:0;color:var(--ink3);font-size:11.5px;letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+#btnPick{padding:4px 10px;font-size:11.5px;border-radius:8px;color:var(--ink2);box-shadow:none}
+#btnPick:hover:not(:disabled){color:var(--ink)}
+
+/* ---------- layout ---------- */
+main{display:block;padding:14px 22px 24px}
+
+/* ---------- cards ---------- */
+.card{background:var(--paper);border:1px solid var(--line);border-radius:16px;box-shadow:inset 0 1px 0 rgba(255,255,255,.75),var(--shadow);position:relative}
+.side-blue{--team:var(--blue);--team-ink:var(--blue-d);--team-soft:var(--blue-soft);--team-line:var(--blue-line);--ring:var(--blue-ring)}
+.side-red{--team:var(--red);--team-ink:var(--red-d);--team-soft:var(--red-soft);--team-line:var(--red-line);--ring:var(--red-ring)}
+
+/* ---------- team card ---------- */
+.team{margin-bottom:14px;overflow:hidden}
+.team::before{content:"";position:absolute;left:0;right:0;top:0;height:84px;pointer-events:none;
+  background:linear-gradient(180deg,var(--team-soft),rgba(255,255,255,0) 100%)}
+.team-head{position:relative;display:flex;align-items:center;gap:10px;padding:12px 16px 8px}
+.tbar{width:4px;height:17px;border-radius:3px;background:var(--team);flex:none}
+.tname{font-size:15px;font-weight:700;letter-spacing:.01em;color:var(--ink);line-height:1}
+.tsub{font-size:10.5px;font-weight:700;letter-spacing:.05em;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.7);color:var(--team-ink);border:1px solid var(--team-line);line-height:1.35}
+.tavg{margin-left:auto;display:flex;align-items:center;gap:14px;font-size:11.5px;color:var(--ink3);white-space:nowrap}
+.tavg .pair{display:inline-flex;align-items:baseline}
+.tavg b{font-family:var(--num);font-weight:700;font-size:14.5px;color:var(--ink);margin-left:4px;letter-spacing:.02em}
+.tavg i{width:3px;height:3px;border-radius:50%;background:#c3cad4}
+
+.thead,.r-main{display:grid;grid-template-columns:minmax(0,1fr) 70px 44px 74px 62px 84px 64px 58px;column-gap:10px;align-items:center}
+.thead{margin:0 14px;padding:0 0 7px;font-size:11px;color:var(--ink3);letter-spacing:.03em;border-bottom:1px solid var(--line);position:relative}
+.thead span{text-align:center}
+.thead span:first-child{text-align:left;padding-left:34px}
+.tbody{position:relative;padding:2px 6px 6px}
+.r-empty{padding:24px 8px 26px;text-align:center;color:var(--ink3);font-size:12px;letter-spacing:.02em}
+
+.row{position:relative;padding:8px 8px 7px;border-radius:11px;cursor:pointer;outline:none;
+  transition:background .15s ease,box-shadow .16s ease}
+.row:hover{background:#f7f8fa}
+.row:focus-visible{box-shadow:inset 0 0 0 2px var(--ring)}
+.row.sel{background:linear-gradient(90deg,var(--team-soft),rgba(255,255,255,0) 88%);box-shadow:inset 0 0 0 1.5px var(--ring)}
+.row.self{background:linear-gradient(90deg,rgba(255,70,85,.085),rgba(255,70,85,0) 82%)}
+.row.self:hover{background:linear-gradient(90deg,rgba(255,70,85,.125),rgba(255,70,85,.015) 82%)}
+.row.self.sel{box-shadow:inset 0 0 0 1.5px rgba(255,70,85,.5)}
+.row + .row::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:#eef0f3;pointer-events:none}
+.row.sel::before,.row.sel + .row::before{opacity:0}
+
+.who{display:flex;align-items:center;gap:8px;min-width:0}
+.ava{width:26px;height:26px;border-radius:50%;flex:none;display:grid;place-items:center;font:700 11.5px var(--sans);
+  background:linear-gradient(135deg,#e6efff,#c9dcff);color:#1d4ed8;border:1px solid rgba(37,99,235,.22)}
+.side-red .ava{background:linear-gradient(135deg,#ffe9e7,#ffd1ce);color:#c22a2f;border-color:rgba(229,72,77,.22)}
+.ava.self{background:linear-gradient(160deg,#ff5b69,#e93646);color:#fff;border-color:rgba(190,30,45,.5);box-shadow:0 3px 8px -3px rgba(234,52,69,.6)}
+.pname{font-size:13px;font-weight:600;color:#1a212e;letter-spacing:.005em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row.self .pname{font-weight:700}
+.tagself{flex:none;font-size:10px;font-weight:700;letter-spacing:.05em;padding:1.5px 6px;border-radius:6px;background:rgba(255,70,85,.1);color:#e03543;border:1px solid rgba(255,70,85,.26);line-height:1.4}
+
+.rank{display:inline-flex;align-items:center;justify-content:center;padding:2.5px 8px;border-radius:7px;font-size:11.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap;
+  background:#f1f3f5;color:#5b6472;border:1px solid rgba(15,23,42,.06)}
+.rk-bronze{background:#fbf0e5;color:#96582b;border-color:rgba(150,88,43,.12)}
+.rk-silver{background:#eef1f5;color:#526174;border-color:rgba(82,97,116,.12)}
+.rk-gold{background:#fbf2d7;color:#8f6a0c;border-color:rgba(143,106,12,.14)}
+.rk-plat{background:#e0f3f1;color:#0e746c;border-color:rgba(14,116,108,.14)}
+.rk-dia{background:#e9e7fb;color:#5642c6;border-color:rgba(86,66,198,.14)}
+.rk-asc{background:#dcf0e2;color:#1c7a3c;border-color:rgba(28,122,60,.14)}
+.rk-imm{background:#fde3e3;color:#b42323;border-color:rgba(180,35,35,.14)}
+.rk-rad{background:#fbe3ee;color:#ad1c4c;border-color:rgba(173,28,76,.15)}
+.rk-iron{background:#eef0f2;color:#4a5562}
+
+.r-lv{font:600 13px var(--num);text-align:center;color:#2c3543;letter-spacing:.03em}
+.r-lv.low{color:#e5484d;font-weight:700}
+.r-kd{display:flex;flex-direction:column;align-items:center;gap:3px}
+.r-kd .v{font:700 15px/1 var(--num);letter-spacing:.02em;color:#2c3543}
+.r-kd .bar{display:block;width:42px;height:3px;border-radius:99px;background:#ebeef2;overflow:hidden}
+.r-kd .bar b{display:block;height:100%;border-radius:99px;background:#a3adbb;transition:width .3s cubic-bezier(.2,.8,.2,1)}
+.r-kd.hot .v{color:#e5484d}
+.r-kd.hot .bar b{background:linear-gradient(90deg,#ff8a5c,#e5484d)}
+.r-kd.warm .v{color:#d97706}
+.r-kd.warm .bar b{background:linear-gradient(90deg,#f6c05a,#e08a0c)}
+.r-acs{font:600 15px/1 var(--num);text-align:center;color:#2c3543;letter-spacing:.02em}
+.r-wr{display:flex;flex-direction:column;align-items:center;gap:2px;line-height:1}
+.r-wr .v{font:700 14.5px/1.05 var(--num);letter-spacing:.02em;color:#2c3543}
+.r-wr .v.g{color:#15803d}.r-wr .v.r{color:#dc2626}
+.r-wr .s{font-size:10.5px;color:var(--ink3);letter-spacing:.01em;white-space:nowrap}
+.r-form{display:flex;align-items:center;justify-content:center;gap:3px;min-height:16px}
+.dot{width:8px;height:16px;border-radius:3px;display:block;background:#e5e7eb}
+.dot.w{background:linear-gradient(180deg,#34d399,#16a34a)}
+.dot.l{background:linear-gradient(180deg,#fb8f8f,#e5484d)}
+.formnone{color:#b6bdc8;font-size:11px}
+.r-cp{display:flex;justify-content:center}
+.r-cp{display:flex;align-items:center;justify-content:flex-end;gap:2px}
+.copybtn{width:28px;height:28px;border-radius:8px;padding:0;background:transparent;border:1px solid transparent;box-shadow:none;color:#9aa5b4;
+  display:inline-flex;align-items:center;justify-content:center;transition:background .15s,color .15s,border-color .15s,transform .08s}
+.copybtn svg{width:15px;height:15px;display:block}
+.copybtn:hover:not(:disabled){background:#eef1f5;color:#1f2937;border-color:#e2e6ec}
+.copybtn:active:not(:disabled){transform:scale(.9)}
+.copybtn.ok{color:#15803d;background:#e9f9ef;border-color:#b7ebc9}
+.copybtn.fail{color:#dc2626;background:#fef2f2;border-color:#f6c9c9}
+
+.r-sub{display:flex;flex-wrap:wrap;gap:3px 16px;padding:3px 2px 0 34px;font-size:11.3px;line-height:1.5;color:#8b94a3;letter-spacing:.005em}
+.r-sub b{font:600 12px var(--num);color:#49546a;margin-left:3px;letter-spacing:.02em}
+.r-sub .curhero{display:inline-flex;align-items:center;gap:5px;padding:1px 8px 1px 4px;border-radius:999px;margin-right:2px;
+  background:var(--team-soft,rgba(15,23,42,.05));border:1px solid var(--team-line,rgba(15,23,42,.12));color:var(--team-ink,#3b4657);
+  font-size:11px;line-height:16px;letter-spacing:.02em}
+.r-sub .curhero i{width:14px;height:14px;border-radius:50%;display:grid;place-items:center;flex:none;font-style:normal;
+  font:700 8.5px/1 var(--sans);color:#fff;background:var(--team,var(--ink3));letter-spacing:0}
+.r-sub .curhero em{font-style:normal;color:var(--ink3);font-weight:500}
+.r-sub .curhero b{font:700 12px/1 var(--sans);color:var(--team-ink,#1f2733);margin-left:0;letter-spacing:.02em}
+
+/* ---------- VS badge ---------- */
+.vs{width:34px;height:34px;margin:-24px auto -24px;border-radius:50%;background:#fff;border:1px solid var(--line2);display:grid;place-items:center;position:relative;z-index:3;
+  box-shadow:0 0 0 4px #f1f2f5,0 8px 18px -8px rgba(16,24,40,.35)}
+.vs b{font:700 11.5px var(--num);letter-spacing:.06em;transform:skewX(-8deg);background:linear-gradient(90deg,#2563eb,#e5484d);-webkit-background-clip:text;background-clip:text;color:transparent}
+
+/* ---------- empty hero ---------- */
+.emptyhero{margin-bottom:14px;padding:42px 24px 46px;display:flex;flex-direction:column;align-items:center;text-align:center}
+.emptyhero .logo{width:48px;height:48px;border-radius:14px;box-shadow:0 10px 20px -8px rgba(15,23,42,.42)}
+.emptyhero h3{margin:14px 0 0;font-size:16px;font-weight:700;letter-spacing:-.005em;color:var(--ink)}
+.emptyhero p{margin:6px 0 0;font-size:12.5px;color:var(--ink3);max-width:430px;line-height:1.65}
+.emptyhero p b{color:var(--ink2);font-weight:600}
+
+/* ---------- detail ---------- */
+.detail{padding:15px 18px 17px;margin-bottom:0;overflow:hidden;scroll-margin-top:64px}
+.detail::before{content:"";position:absolute;left:0;right:0;top:0;height:96px;pointer-events:none;
+  background:linear-gradient(180deg,var(--team-soft,transparent),rgba(255,255,255,0) 100%)}
+.detail.empty{padding:30px 18px;text-align:center;color:var(--ink3);font-size:12.5px;letter-spacing:.01em}
+.d-inner{position:relative}
+.d-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px 16px;flex-wrap:wrap}
+.d-eyebrow{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.09em;color:var(--ink3);margin-bottom:5px}
+.d-eyebrow i{width:6px;height:6px;border-radius:50%;background:var(--team);display:block}
+.d-name{font-size:21px;font-weight:700;letter-spacing:-.01em;line-height:1.22;color:#0f141d;word-break:break-all}
+.d-name .tagself{vertical-align:3px;margin-left:8px;font-size:10.5px;padding:2px 7px}
+.d-facts{display:flex;gap:7px;flex-wrap:wrap}
+.fact{display:inline-flex;align-items:baseline;gap:5px;background:rgba(255,255,255,.78);border:1px solid #e9ecf1;border-radius:9px;padding:5px 11px}
+.fact i{font-style:normal;font-size:11px;color:var(--ink3)}
+.fact b{font-size:12.5px;font-weight:600;color:#1f2733}
+.fact b.num{font-family:var(--num);font-size:14px;letter-spacing:.03em}
+
+.nowbar{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;margin-top:11px;padding:7px 12px;border-radius:12px;
+  background:linear-gradient(90deg,var(--team-soft),rgba(255,255,255,0) 78%);border:1px solid var(--team-line)}
+.nowhero{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.nowhero i{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;flex:none;font-style:normal;
+  font:700 10.5px/1 var(--sans);color:#fff;background:var(--team);box-shadow:0 2px 5px -2px var(--team-line)}
+.nowhero em{font-style:normal;font-size:11px;color:var(--ink3);letter-spacing:.04em}
+.nowhero b{font-size:14px;font-weight:700;color:var(--team-ink);letter-spacing:.01em}
+.nowitem{display:inline-flex;align-items:baseline;gap:5px;font-size:11px;color:var(--ink3);white-space:nowrap}
+.nowitem em{font-style:normal;letter-spacing:.03em}
+.nowitem b{font:700 14px/1 var(--num);color:#1f2733;letter-spacing:.02em}
+.nowitem b i{font-style:normal}
+.nowitem b i.k{color:#2563eb}.nowitem b i.d{color:#e5484d}.nowitem b i.a{color:#d97706}
+.nowtag{display:inline-flex;align-items:center;justify-content:center;font-size:10.5px;font-weight:700;padding:1.5px 7px;border-radius:6px;line-height:1.35}
+.nowtag.w{background:#e9f9ef;color:#15803d;border:1px solid #c4eed4}
+.nowtag.l{background:#fef1f0;color:#dc2626;border:1px solid #f8d0ce}
+
+.tiles{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-top:13px}
+.tile{background:var(--paper2);border:1px solid #eef0f3;border-radius:12px;padding:9px 12px 10px;min-width:0;box-shadow:inset 0 1px 0 rgba(255,255,255,.8);animation:tileIn .32s cubic-bezier(.2,.8,.2,1) both}
+.tile .k{font-size:11px;color:var(--ink3);letter-spacing:.02em;margin-bottom:3px;white-space:nowrap}
+.tile .v{font:700 21px/1.1 var(--num);letter-spacing:.02em;color:#131a24;white-space:nowrap}
+.tile .v.g{color:#15803d}.tile .v.r{color:#dc2626}.tile .v.hot{color:#e5484d}.tile .v.warm{color:#d97706}
+@keyframes tileIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+
+.kda{display:flex;align-items:center;gap:14px;margin-top:8px;background:var(--paper2);border:1px solid #eef0f3;border-radius:12px;padding:9px 13px}
+.kda .lab{font-size:11px;color:var(--ink3);white-space:nowrap;letter-spacing:.02em}
+.kda .nums{display:flex;align-items:baseline;font-family:var(--num);font-weight:700;font-size:16px;letter-spacing:.03em;white-space:nowrap}
+.kda .nums em{font-style:normal;color:#c3cad4;font-weight:400;margin:0 6px;font-size:12px}
+.kda .nums .k{color:#2563eb}.kda .nums .d{color:#e5484d}.kda .nums .a{color:#d97706}
+.kda .bar{flex:1;min-width:60px;height:6px;border-radius:99px;display:flex;gap:2px}
+.kda .bar i{display:block;height:100%;border-radius:99px;min-width:4px}
+.kda .bar i.k{background:#5b93f5}.kda .bar i.d{background:#f27a7d}.kda .bar i.a{background:#f0b24a}
+
+.agsec,.recentsec{margin-top:13px;position:relative}
+.d-label{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;letter-spacing:.08em;color:#3b4657;margin-bottom:7px}
+.d-label::before{content:"";width:3px;height:11px;border-radius:2px;background:var(--team,var(--ink3))}
+.d-label .cnt{font-weight:500;color:var(--ink3);letter-spacing:.02em;margin-left:2px}
+.agents{display:grid;grid-template-columns:repeat(auto-fit,minmax(166px,1fr));gap:7px}
+.ag{background:var(--paper2);border:1px solid #eef0f3;border-radius:11px;padding:8px 10px 9px;min-width:0;animation:tileIn .32s cubic-bezier(.2,.8,.2,1) both}
+.agtop{display:flex;align-items:center;gap:8px;min-width:0}
+.ag .ab{width:24px;height:24px;border-radius:7px;background:#fff;border:1px solid #e3e7ec;display:grid;place-items:center;font:700 11.5px var(--sans);color:#4b5563;flex:none}
+.agtop b{font-size:12.5px;font-weight:700;color:#1b2330;white-space:nowrap}
+.agm{margin-left:auto;font-size:10.8px;color:var(--ink3);white-space:nowrap}
+.agstats{display:grid;grid-template-columns:repeat(3,1fr);margin-top:7px;padding-top:6px;border-top:1px dashed #e3e8ee;column-gap:4px}
+.agstats span{display:flex;flex-direction:column;gap:1px;min-width:0}
+.agstats i{font-style:normal;font-size:9.8px;color:#9aa5b4;letter-spacing:.03em;white-space:nowrap}
+.agstats b{font:600 12.3px var(--num);color:#2c3543;letter-spacing:.02em;white-space:nowrap}
+.agstats b.g{color:#15803d}
+
+.mlist{display:grid;grid-template-columns:1fr 1fr;column-gap:24px;row-gap:0}
+.mrow{display:grid;grid-template-columns:24px minmax(0,1fr) 96px 74px 62px;align-items:center;column-gap:8px;padding:6px 2px;border-bottom:1px solid #f0f2f5}
+.mres{display:inline-flex;align-items:center;justify-content:center;width:22px;height:19px;border-radius:6px;font-size:10.5px;font-weight:700}
+.mres.w{background:#e9f9ef;color:#15803d;border:1px solid #c4eed4}
+.mres.l{background:#fef1f0;color:#dc2626;border:1px solid #f8d0ce}
+.m-map{font-weight:600;color:#232b38;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.3px}
+.m-map em{font-style:normal;font-weight:500;color:var(--ink3);font-size:11px;margin-left:6px}
+.m-time{color:var(--ink3);font:500 11.3px var(--num);letter-spacing:.04em;text-align:right;white-space:nowrap}
+.m-kda{font:600 12.5px var(--num);color:#1b2330;text-align:right;letter-spacing:.03em;white-space:nowrap}
+.m-acs{font:500 11px var(--num);color:var(--ink3);text-align:right;letter-spacing:.03em;white-space:nowrap}
+
+/* ---------- toast ---------- */
+#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(8px) scale(.96);background:rgba(17,24,39,.94);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid rgba(255,255,255,.14);color:#fff;padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:500;letter-spacing:.01em;
+  opacity:0;pointer-events:none;transition:opacity .2s ease,transform .24s cubic-bezier(.2,.8,.2,1);z-index:99;box-shadow:0 14px 34px -10px rgba(15,23,42,.5)}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}
+
+@media (prefers-reduced-transparency: reduce){
+  header{background:#fff;backdrop-filter:none;-webkit-backdrop-filter:none}
+  #toast{background:#111827;backdrop-filter:none;-webkit-backdrop-filter:none}
+  body::before{display:none}
+}
+@media (prefers-reduced-motion: reduce){
+  html{scroll-behavior:auto}
+  *{transition:none !important;animation:none !important}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 256 256" aria-hidden="true"><defs><linearGradient id="lBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#252d3b"/><stop offset="1" stop-color="#0b0e14"/></linearGradient><radialGradient id="lGl" cx=".24" cy=".2" r=".62"><stop offset="0" stop-color="#3b82f6" stop-opacity=".5"/><stop offset="1" stop-color="#3b82f6" stop-opacity="0"/></radialGradient><radialGradient id="lGr" cx=".76" cy=".2" r=".62"><stop offset="0" stop-color="#e5484d" stop-opacity=".46"/><stop offset="1" stop-color="#e5484d" stop-opacity="0"/></radialGradient><linearGradient id="lBl" x1="46" y1="62" x2="128" y2="196" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#68a8ff"/><stop offset="1" stop-color="#2563eb"/></linearGradient><linearGradient id="lRd" x1="128" y1="138" x2="210" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#e03c46"/><stop offset="1" stop-color="#ff7e74"/></linearGradient></defs><rect x="2" y="2" width="252" height="252" rx="55" fill="url(#lBg)"/><rect x="2" y="2" width="252" height="252" rx="55" fill="url(#lGl)"/><rect x="2" y="2" width="252" height="252" rx="55" fill="url(#lGr)"/><polygon points="46,62 92,62 128,138 128,196 106,196" fill="url(#lBl)"/><polygon points="128,138 164,62 210,62 150,196 128,196" fill="url(#lRd)"/><rect x="4" y="4" width="248" height="248" rx="53" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="2"/></svg>
+    <div class="wordmark">同局全员战绩</div>
+  </div>
+  <div class="actions">
+    <div id="pill" class="pill">未连接</div>
+    <button id="btnConnect" class="primary">连接数据源</button>
+    <button id="btnRefresh">刷新数据</button>
+    <button id="btnStop">断开并还原</button>
+    <button id="btnQuit" class="ghost" title="退出程序并还原系统">退出</button>
+  </div>
+  <div class="wctl hidden" id="wctl">
+    <button class="wbtn" id="btnMin" title="最小化" aria-label="最小化"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 12.5h12"/></svg></button>
+    <button class="wbtn close" id="btnClose" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6.6 6.6l10.8 10.8M17.4 6.6L6.6 17.4"/></svg></button>
+  </div>
+</header>
+<div id="banner" class="hidden"></div>
+<div class="gamebar">
+  <span class="gb-tag">当前对局</span>
+  <span class="gb-sep"></span>
+  <div class="meta" id="meta">加载中…</div>
+  <button id="btnPick" title="找不到日志时，手动选择 ShooterGame.log 文件">选择日志…</button>
+</div>
+<main>
+  <section class="card team side-blue hidden" id="teamBlue">
+    <div class="team-head">
+      <span class="tbar"></span><span class="tname">蓝方</span><span class="tsub">我方</span>
+      <div class="tavg"><span class="pair">均 KD <b id="avgKdBlue">0.00</b></span><i></i><span class="pair">均 ACS <b id="avgAcsBlue">0</b></span></div>
+    </div>
+    <div class="thead"><span>玩家</span><span>段位</span><span>等级</span><span>场均 KD</span><span>场均 ACS</span><span>胜率</span><span>近期</span><span></span></div>
+    <div class="tbody" id="tbBlue"></div>
+  </section>
+  <div class="vs hidden" id="vsBadge" aria-hidden="true"><b>VS</b></div>
+  <section class="card team side-red hidden" id="teamRed">
+    <div class="team-head">
+      <span class="tbar"></span><span class="tname">红方</span><span class="tsub">对手</span>
+      <div class="tavg"><span class="pair">均 KD <b id="avgKdRed">0.00</b></span><i></i><span class="pair">均 ACS <b id="avgAcsRed">0</b></span></div>
+    </div>
+    <div class="thead"><span>玩家</span><span>段位</span><span>等级</span><span>场均 KD</span><span>场均 ACS</span><span>胜率</span><span>近期</span><span></span></div>
+    <div class="tbody" id="tbRed"></div>
+  </section>
+  <section class="card emptyhero" id="emptyAll">
+    <svg class="logo" viewBox="0 0 256 256" aria-hidden="true"><defs><linearGradient id="eBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#252d3b"/><stop offset="1" stop-color="#0b0e14"/></linearGradient><radialGradient id="eGl" cx=".24" cy=".2" r=".62"><stop offset="0" stop-color="#3b82f6" stop-opacity=".5"/><stop offset="1" stop-color="#3b82f6" stop-opacity="0"/></radialGradient><radialGradient id="eGr" cx=".76" cy=".2" r=".62"><stop offset="0" stop-color="#e5484d" stop-opacity=".46"/><stop offset="1" stop-color="#e5484d" stop-opacity="0"/></radialGradient><linearGradient id="eBl" x1="46" y1="62" x2="128" y2="196" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#68a8ff"/><stop offset="1" stop-color="#2563eb"/></linearGradient><linearGradient id="eRd" x1="128" y1="138" x2="210" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#e03c46"/><stop offset="1" stop-color="#ff7e74"/></linearGradient></defs><rect x="2" y="2" width="252" height="252" rx="55" fill="url(#eBg)"/><rect x="2" y="2" width="252" height="252" rx="55" fill="url(#eGl)"/><rect x="2" y="2" width="252" height="252" rx="55" fill="url(#eGr)"/><polygon points="46,62 92,62 128,138 128,196 106,196" fill="url(#eBl)"/><polygon points="128,138 164,62 210,62 150,196 128,196" fill="url(#eRd)"/><rect x="4" y="4" width="248" height="248" rx="53" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="2"/></svg>
+    <h3>还没有这一局的名单</h3>
+    <p>点右上角 <b>「连接数据源」</b>，在 WeGame → 无畏契约 页面点一次 <b>↻</b>，几秒后 10 名玩家就会出现在这里。</p>
+  </section>
+  <section class="card detail empty" id="detail">点上方任意一名玩家，这里会显示他的本局英雄、生涯、常用特工与最近对局。</section>
+</main>
+<div id="toast"></div>
+<script>
+let curData=null, curFetched=0, selSubj=null, logsCount=-1;
+const $=id=>document.getElementById(id);
+const ICOPY='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8.6" y="8.6" width="11.4" height="11.4" rx="2.6"/><path d="M15.4 8.6V6A2.4 2.4 0 0 0 13 3.6H6.4A2.4 2.4 0 0 0 4 6v6.6A2.4 2.4 0 0 0 6.4 15h2.2"/></svg>';
+const IBRIEF='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 3.2 5.6 13.4h5.1L10.2 20.8 18.4 10.3h-5.2l0-7.1z"/></svg>';
+const ICHECK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.6l4.5 4.5L19 7.4"/></svg>';
+const IFAIL='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5.8v8"/><circle cx="12" cy="18.2" r="1.15" fill="currentColor" stroke="none"/></svg>';
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function pct(x){return (Number(x||0)*100).toFixed(1)+'%';}
+function f1(x){return Number(x||0).toFixed(1);}
+function f2(x){return Number(x||0).toFixed(2);}
+function short(t){return (t||'').slice(5,16);}
+function fmtRec(b){ let acs=''; if(b.score&&b.rounds){acs=' ACS '+Math.round(Number(b.score)/Math.max(1,Number(b.rounds)));} return `${short(b.time)} ${b.map||'?'} ${b.k}/${b.d}/${b.a}${acs} ${b.won?'胜':'负'}`; }
+function playerText(p){
+  const L=[];
+  L.push(`${p.name}${p.self?'（自己）':''}`);
+  L.push(`等级: ${p.level==null?'—':p.level} ｜ 当前段位: ${p.tier_label} ｜ 生涯最高: ${p.max_tier_label||'—'}`);
+  L.push(`本赛季: ${p.games} 场 ｜ 胜率 ${pct(p.winrate)} ｜ KD ${f2(p.kd)} ｜ ACS ${f1(p.acs)} ｜ 爆头率 ${pct(p.hs)} ｜ 回合均伤 ${f1(p.adr)} ｜ 击杀/死亡/助攻 ${p.kills}/${p.deaths}/${p.assists}`);
+  if(p.agent_now){
+    let hn='本局英雄: '+p.agent_now;
+    if(p.match&&p.match.k!=null){ hn+='（本局 '+p.match.k+'/'+p.match.d+'/'+p.match.a+' '+(p.match.won?'胜':'负')+(p.match.map?' · '+p.match.map:'')+'）'; }
+    L.push(hn);
+  }
+  if(p.agents&&p.agents.length) L.push('常用特工: '+p.agents.map(a=>`${a.name}(${a.games}场 胜率${pct(a.win_rate)} KD ${f2(a.kda)} ACS ${f1(a.acs)})`).join(' ｜ '));
+  if(p.recent&&p.recent.length){ L.push(`最近对局(${p.recent.length}场):`); p.recent.slice(0,10).forEach(b=>L.push('  '+fmtRec(b))); }
+  return L.join('\n');
+}
+// 简版一行：昵称 本局英雄 段位 KD 1.09 P59 ACS 274 2场2胜 296 级
+function playerBrief(p){
+  const tier=String(p.tier_label||'—').replace(/1$/,'I').replace(/2$/,'II').replace(/3$/,'III');
+  const wr=Number(p.winrate||0), g=Number(p.games||0)||0, wins=Math.round(g*wr);
+  return [p.name, p.agent_now||'', tier, 'KD '+f2(p.kd), 'P'+Math.round(wr*100), 'ACS '+Math.round(Number(p.acs||0)),
+          g+'场'+wins+'胜', (p.level==null?'—':p.level)+' 级'].filter(x=>x!=='').join(' ');
+}
+function tierKey(t){
+  t=String(t||'');
+  if(!t||t.indexOf('未')===0) return 'unranked';
+  const c=t[0];
+  if(c==='黑') return 'iron'; if(c==='青') return 'bronze'; if(c==='白') return 'silver'; if(c==='黄') return 'gold';
+  if(c==='铂') return 'plat'; if(c==='钻') return 'dia'; if(c==='超') return 'asc'; if(c==='神') return 'imm'; if(c==='源') return 'rad';
+  return 'unranked';
+}
+function kdClass(k){ k=Number(k||0); return k>=1.4?'hot':(k>=1.05?'warm':''); }
+let toastTimer=0;
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove('show'), 1600); }
+async function copyPlayer(p, btn, kind){
+  const brief=kind==='brief';
+  const text=brief?playerBrief(p):playerText(p);
+  let ok=false;
+  try{ await navigator.clipboard.writeText(text); ok=true; }catch(e){}
+  if(!ok){
+    try{ const ta=document.createElement('textarea'); ta.value=text; ta.style.position='fixed'; ta.style.left='-9999px'; document.body.appendChild(ta); ta.focus(); ta.select(); ok=document.execCommand('copy'); ta.remove(); }catch(e){}
+  }
+  if(btn){ btn.innerHTML= ok?ICHECK:IFAIL; btn.classList.toggle('ok',ok); btn.classList.toggle('fail',!ok); clearTimeout(btn._t); btn._t=setTimeout(()=>{ btn.innerHTML=brief?IBRIEF:ICOPY; btn.classList.remove('ok','fail'); }, 1200); }
+  toast(ok ? (brief ? '已复制 '+p.name+' 的简版数据' : '已复制 '+p.name+' 的全部数据') : '复制失败，请重试');
+}
+function rowHtml(p){
+  const lv=p.level==null?'—':p.level;
+  const low=(p.level!=null&&p.level<=30);
+  const kd=Number(p.kd||0), kdPct=Math.max(5,Math.min(100,kd/2.2*100));
+  const wr=Number(p.winrate||0);
+  const dots=(p.recent||[]).slice(0,5).map(b=>`<i class="dot ${b.won?'w':'l'}" title="${esc(fmtRec(b))}"></i>`).join('')||'<span class="formnone">—</span>';
+  const ag=(p.agents||[]).slice(0,3).map(a=>esc(a.name)).join(' · ');
+  const hnow=p.agent_now?`<span class="curhero" title="本局使用的英雄"><i>${esc(String(p.agent_now).charAt(0))}</i><em>本局英雄</em><b>${esc(p.agent_now)}</b></span>`:'';
+  const ava=(p.name||'?').trim().charAt(0)||'?';
+  return `<div class="row ${p.self?'self':''} ${selSubj===p.subject?'sel':''}" data-s="${esc(p.subject)}" tabindex="0" role="button" aria-pressed="${selSubj===p.subject?'true':'false'}">
+    <div class="r-main">
+      <div class="who"><span class="ava ${p.self?'self':''}">${esc(ava)}</span><span class="pname" title="${esc(p.name)}">${esc(p.name)}</span>${p.self?'<span class="tagself">自己</span>':''}</div>
+      <div class="r-rank"><span class="rank rk-${tierKey(p.tier_label)}">${esc(p.tier_label)}</span></div>
+      <div class="r-lv num ${low?'low':''}">${esc(lv)}</div>
+      <div class="r-kd ${kdClass(kd)}"><span class="v">${f2(kd)}</span><i class="bar"><b style="width:${kdPct.toFixed(0)}%"></b></i></div>
+      <div class="r-acs">${f1(p.acs)}</div>
+      <div class="r-wr"><span class="v ${wr>=0.5?'g':'r'}">${pct(wr)}</span><span class="s">${p.games} 场</span></div>
+      <div class="r-form">${dots}</div>
+      <div class="r-cp"><button class="copybtn brief" data-s="${esc(p.subject)}" data-k="brief" title="复制简版：昵称 本局英雄 段位 KD 胜率 ACS 场次/胜场 等级" aria-label="复制简版数据">${IBRIEF}</button><button class="copybtn" data-s="${esc(p.subject)}" data-k="full" title="复制 ${esc(p.name)} 的全部数据" aria-label="复制全部数据">${ICOPY}</button></div>
+    </div>
+    <div class="r-sub">${hnow}<span>爆头率<b>${pct(p.hs)}</b></span><span>回合均伤<b>${f1(p.adr)}</b></span><span>击杀/死亡/助攻<b>${p.kills} / ${p.deaths} / ${p.assists}</b></span>${ag?`<span>常用特工<b>${ag}</b></span>`:''}</div>
+  </div>`;
+}
+function renderTeam(tbId, avgKdId, avgAcsId, list){
+  const tb=$(tbId);
+  if(!list.length){ tb.innerHTML='<div class="r-empty">没有名单</div>'; $(avgKdId).textContent='—'; $(avgAcsId).textContent='—'; return; }
+  let sk=0, sa=0;
+  list.forEach(p=>{ sk+=Number(p.kd||0); sa+=Number(p.acs||0); });
+  $(avgKdId).textContent=f2(sk/list.length);
+  $(avgAcsId).textContent=String(Math.round(sa/list.length));
+  tb.innerHTML=list.map(rowHtml).join('');
+}
+function splitTeams(ps){
+  const hasTeam=ps.some(p=>p.team===0||p.team===1);
+  if(hasTeam) return [ps.filter(p=>(p.team|0)===0), ps.filter(p=>(p.team|0)===1)];
+  return [ps.slice(0,5), ps.slice(5)];
+}
+function drawTable(){
+  const tbB=$('tbBlue'), tbR=$('tbRed');
+  const d=curData;
+  const empty=!d||!d.players||!d.players.length;
+  $('emptyAll').classList.toggle('hidden',!empty);
+  $('teamBlue').classList.toggle('hidden',empty);
+  $('teamRed').classList.toggle('hidden',empty);
+  $('vsBadge').classList.toggle('hidden',empty);
+  if(empty){
+    tbB.innerHTML=''; tbR.innerHTML=''; drawDetail(); return;
+  }
+  const [blue,red]=splitTeams(d.players);
+  renderTeam('tbBlue','avgKdBlue','avgAcsBlue',blue);
+  renderTeam('tbRed','avgKdRed','avgAcsRed',red);
+  document.querySelectorAll('.tbody').forEach(box=>{
+    box.onclick=(ev)=>{
+      const b=ev.target.closest('button.copybtn');
+      if(b){ ev.stopPropagation(); const p=curData.players.find(x=>x.subject===b.dataset.s); if(p) copyPlayer(p,b,b.dataset.k); return; }
+      const r=ev.target.closest('.row'); if(!r) return;
+      selectSubject(r.dataset.s);
+    };
+    box.onkeydown=(ev)=>{
+      if(ev.key!=='Enter'&&ev.key!==' ') return;
+      const r=ev.target.closest('.row'); if(!r) return;
+      ev.preventDefault(); selectSubject(r.dataset.s);
+    };
+  });
+  drawDetail();
+}
+function selectSubject(s){
+  selSubj=s; drawTable();
+  const d=$('detail'); if(!d||d.classList.contains('empty')) return;
+  const r=d.getBoundingClientRect();
+  if(r.top>window.innerHeight-140 || r.top<60){
+    const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+    d.scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});
+  }
+}
+function sideOf(p){
+  const ps=(curData&&curData.players)||[];
+  if(ps.some(x=>x.team===0||x.team===1)) return (p.team|0)===1?'red':'blue';
+  return ps.indexOf(p)>=5?'red':'blue';
+}
+function tile(k,v,cls,delay){ return `<div class="tile" style="animation-delay:${delay}ms"><div class="k">${k}</div><div class="v ${cls||''}">${esc(v)}</div></div>`; }
+function drawDetail(){
+  const el=$('detail');
+  const p=(curData&&curData.players||[]).find(x=>x.subject===selSubj);
+  if(!p){ el.className='card detail empty'; el.innerHTML='点上方任意一名玩家，这里会显示他的本局英雄、生涯、常用特工与最近对局。'; return; }
+  const side=sideOf(p);
+  el.className='card detail side-'+side;
+  const kk=Number(p.kills||0), dd=Number(p.deaths||0), aa=Number(p.assists||0);
+  const tot=kk+dd+aa||1;
+  const kd=Number(p.kd||0), wr=Number(p.winrate||0);
+  let h=`<div class="d-inner">`;
+  h+=`<div class="d-head"><div><div class="d-eyebrow"><i></i>${side==='blue'?'蓝方':'红方'} · 选手档案</div>`+
+     `<div class="d-name">${esc(p.name)}${p.self?'<span class="tagself">自己</span>':''}</div></div>`+
+     `<div class="d-facts"><span class="fact"><i>等级</i><b class="num">${p.level==null?'—':esc(p.level)}</b></span>`+
+     `<span class="fact"><i>当前段位</i><b>${esc(p.tier_label)}</b></span>`+
+     `<span class="fact"><i>生涯最高</i><b>${esc(p.max_tier_label||'—')}</b></span></div></div>`;
+  if(p.agent_now){
+    const m=p.match;
+    let mh='';
+    if(m&&m.k!=null){
+      mh+=`<span class="nowitem"><em>本局战绩</em><b><i class="k">${esc(m.k)}</i>/<i class="d">${esc(m.d)}</i>/<i class="a">${esc(m.a)}</i></b></span>`+
+          `<span class="nowtag ${m.won?'w':'l'}">${m.won?'胜':'负'}</span>`;
+      const rd=Number(m.rounds||0), rw=Number(m.rounds_won||0);
+      if(rd>0&&m.rounds_won!=null) mh+=`<span class="nowitem"><em>比分</em><b>${rw} : ${rd-rw}</b></span>`;
+      if(m.map) mh+=`<span class="nowitem"><em>地图</em><b>${esc(m.map)}</b></span>`;
+    }
+    h+=`<div class="nowbar"><span class="nowhero"><i>${esc(String(p.agent_now).charAt(0))}</i><em>本局英雄</em><b>${esc(p.agent_now)}</b></span>${mh}</div>`;
+  }
+  h+=`<div class="tiles">`
+    + tile('场次',p.games,'',0)
+    + tile('胜率',pct(wr),wr>=0.5?'g':'r',25)
+    + tile('场均 KD',f2(kd),kdClass(kd),50)
+    + tile('场均 ACS',f1(p.acs),'',75)
+    + tile('爆头率',pct(p.hs),'',100)
+    + tile('回合均伤',f1(p.adr),'',125)
+    + `</div>`;
+  h+=`<div class="kda"><span class="lab">击杀 / 死亡 / 助攻</span>`+
+     `<span class="nums"><span class="k">${kk}</span><em>/</em><span class="d">${dd}</span><em>/</em><span class="a">${aa}</span></span>`+
+     `<div class="bar"><i class="k" style="flex:${Math.max(kk,0.02)} 1 0"></i><i class="d" style="flex:${Math.max(dd,0.02)} 1 0"></i><i class="a" style="flex:${Math.max(aa,0.02)} 1 0"></i></div></div>`;
+  if(p.agents&&p.agents.length){
+    h+=`<div class="agsec"><div class="d-label">常用特工 · 生涯<span class="cnt">${p.agents.length} 个</span></div><div class="agents">`+
+       p.agents.map((a,i)=>`<div class="ag" style="animation-delay:${140+i*30}ms"><div class="agtop"><span class="ab">${esc(String(a.name||'?').charAt(0))}</span><b>${esc(a.name)}</b><span class="agm">${esc(a.games)} 场</span></div><div class="agstats"><span><i>胜率</i><b class="${Number(a.win_rate||0)>=0.5?'g':''}">${pct(a.win_rate)}</b></span><span><i>KD</i><b>${f2(a.kda)}</b></span><span><i>ACS</i><b>${f1(a.acs)}</b></span></div></div>`).join('')+
+       `</div></div>`;
+  }
+  if(p.recent&&p.recent.length){
+    h+=`<div class="recentsec"><div class="d-label">最近对局<span class="cnt">${p.recent.length} 场</span></div><div class="mlist">`+p.recent.slice(0,10).map(b=>{
+      let acs=''; if(b.score&&b.rounds){acs='ACS '+Math.round(Number(b.score)/Math.max(1,Number(b.rounds)));}
+      return `<div class="mrow"><span class="mres ${b.won?'w':'l'}">${b.won?'胜':'负'}</span><span class="m-map">${esc(b.map||'?')}${b.agent_name?`<em>${esc(b.agent_name)}</em>`:''}</span><span class="m-time">${esc(short(b.time))}</span><span class="m-kda">${b.k}/${b.d}/${b.a}</span><span class="m-acs">${acs}</span></div>`;
+    }).join('')+`</div></div>`;
+  }
+  h+=`</div>`;
+  el.innerHTML=h;
+}
+async function post(u){ try{ await fetch(u,{method:'POST'}); }catch(e){} }
+$('btnConnect').onclick=()=>post('/api/connect');
+$('btnRefresh').onclick=()=>post('/api/refresh');
+$('btnStop').onclick=()=>post('/api/stop');
+$('btnPick').onclick=()=>post('/api/picklog');
+$('btnQuit').onclick=async()=>{ try{ await fetch('/api/quit',{method:'POST'}); }catch(e){} setTimeout(()=>{ try{ window.close(); }catch(e){} }, 200); };
+function applyState(s){
+  const pill=$('pill'); pill.textContent=s.status||'未连接';
+  pill.className='pill '+(s.state==='connected'?'ok':(s.state==='waiting'||s.state==='connecting'||s.state==='fetching'?'warn':(s.state==='error'?'err':'dim')));
+  $('btnConnect').disabled=!!s.busy; $('btnRefresh').disabled=!!s.busy;
+  $('btnConnect').className=s.connected?'':'primary';
+  const b=$('banner');
+  if(s.state==='waiting'){ b.className=''; b.innerHTML='请切到 <b>WeGame → 无畏契约</b> 页面，点左上角的 <b>↻</b>（刷新）一次 —— 只需一次，之后会自动出表。'; }
+  else if(s.state==='connecting'){ b.className=''; b.innerHTML='正在启用本地数据桥（会临时设置系统代理与证书；点「断开并还原」或关闭窗口时自动还原）…'; }
+  else if(s.state==='fetching'){ b.className=''; b.innerHTML='正在从 WeGame 查询本局玩家数据…'; }
+  else b.className='hidden';
+  $('meta').textContent=s.info||'';
+  if(s.data && s.data.fetched_at!==curFetched){ curFetched=s.data.fetched_at; curData=s.data; if(!selSubj) selSubj=(s.data.players[0]||{}).subject; drawTable(); }
+  if(s.logs && s.logs.length!==logsCount){ logsCount=s.logs.length; const l=$('logs'); if(l){ l.innerHTML=s.logs.map(esc).join('<br>'); l.scrollTop=l.scrollHeight; } }
+}
+const hd=document.querySelector('header');
+const HOST=!!(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage);
+if(HOST){
+  $('wctl').classList.remove('hidden');
+  $('btnQuit').classList.add('hidden');
+  $('btnMin').onclick=()=>window.chrome.webview.postMessage('min');
+  $('btnClose').onclick=()=>window.chrome.webview.postMessage('close');
+  hd.addEventListener('pointerdown',ev=>{
+    if(ev.button!==0) return;
+    if(ev.target.closest('button,.pill')) return;
+    window.chrome.webview.postMessage('drag');
+  });
+}
+addEventListener('scroll',()=>{ hd.classList.toggle('scrolled', window.scrollY>4); },{passive:true});
+async function poll(){ try{ const r=await fetch('/api/state'); applyState(await r.json()); }catch(e){} setTimeout(poll,1000); }
+poll();
+</script>
+</body>
+</html>"""
+
+
+def kill_edge_profile():
+    """关掉本程序专用 Edge 配置（edge_profile）的窗口/进程。"""
+    if os.name != "nt":
+        return
+    try:
+        prof = str(DATA_DIR / "edge_profile").replace("'", "''")
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+             "Where-Object { $_.CommandLine -like '*%s*' } | "
+             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" % prof],
+            capture_output=True, creationflags=NO_WINDOW, timeout=15)
+    except Exception:
+        pass
+
+
+def _shell_dir():
+    """自带 WebView2 窗口宿主（shell 目录）的路径；没有就返回 None。"""
+    cands = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cands.append(Path(base) / "shell")
+    try:
+        cands.append(Path(__file__).resolve().parent / "shell")
+    except Exception:
+        pass
+    if getattr(sys, "frozen", False):
+        try:
+            cands.append(Path(sys.executable).resolve().parent / "shell")
+        except Exception:
+            pass
+    for p in cands:
+        if (p / "VacShell.exe").exists():
+            return p
+    return None
+
+
+def kill_shell():
+    """关掉自带窗口宿主 VacShell.exe。"""
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(["taskkill", "/IM", "VacShell.exe", "/F"],
+                       capture_output=True, creationflags=NO_WINDOW, timeout=8)
+    except Exception:
+        pass
+
+
+def launch_shell(url, width=998, height=628):
+    """用自带的 WebView2 无边框圆角窗口打开界面；不可用或失败返回 None（交回 Edge）。"""
+    if os.name != "nt" or "--browser" in sys.argv:
+        return None
+    sd = _shell_dir()
+    if not sd:
+        return None
+    data = DATA_DIR / "webview2"
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        for f in ("shell_ok.txt", "shell_err.txt"):
+            try:
+                (data / f).unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        proc = subprocess.Popen([str(sd / "VacShell.exe"), "--url", url,
+                                 "--width", str(width), "--height", str(height),
+                                 "--data", str(data)], cwd=str(sd))
+    except Exception:
+        return None
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        if (data / "shell_ok.txt").exists():
+            return proc
+        if proc.poll() is not None:
+            return None
+        time.sleep(0.12)
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    return None
+
+
+def run_gui():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import webbrowser
+
+    # 启动第一步就把自身 exe 缓存到固定目录，之后再被移动/隔离也不影响数据桥启动
+    try:
+        ensure_runner()
+    except Exception:
+        pass
+
+    class WebApp:
+        def __init__(self):
+            self.bridge = Bridge(log=self.log)
+            self.logs = deque(maxlen=400)
+            self.state = "idle"
+            self.status = "未连接"
+            self.data = None
+            self.connected = False
+            self.busy = False
+            self.stop_flag = False
+            self.last_subs = []
+            self.log_path = detect_log_path()
+            self.last_poll = 0.0
+            self.ui_was_seen = False
+            self.httpd = None
+            self.lock = threading.Lock()
+
+        def log(self, msg):
+            self.logs.append(time.strftime("[%H:%M:%S] ") + msg)
+
+        def snapshot(self):
+            self.last_poll = time.time()
+            self.ui_was_seen = True
+            if self.data:
+                info = "%s · %d 人 · 更新 %s ｜ 日志：%s" % (
+                    self.data.get("season_name") or "—", len(self.data.get("players") or []),
+                    time.strftime("%H:%M:%S", time.localtime(self.data.get("fetched_at") or 0)), self.log_path)
+            else:
+                info = "日志：%s ｜ 日志里最近一局名单：%d 人" % (self.log_path, len(self.last_subs))
+            return {"state": self.state, "status": self.status, "connected": self.connected,
+                    "busy": self.busy, "info": info, "data": self.data, "logs": list(self.logs)}
+
+        def boot(self):
+            try:
+                self.bridge.cleanup_leftover()
+            except Exception:
+                pass
+            self.last_subs = recent_subjects(self.log_path)
+            self.log("程序就绪。流程：点 ① 连接 WeGame 数据源 → 按提示在 WeGame 里点一次刷新 → 自动出表。")
+            if "--demo" in sys.argv:
+                demo_file = RESULT_FILE
+                di = sys.argv.index("--demo")
+                if di + 1 < len(sys.argv) and os.path.isfile(sys.argv[di + 1]):
+                    demo_file = Path(sys.argv[di + 1])
+                if demo_file.exists():
+                    try:
+                        self.data = json.loads(demo_file.read_text(encoding="utf-8"))
+                        self.status = "演示数据（未连接）"
+                        self.log("已载入演示结果（demo 模式，不访问网络）")
+                    except Exception as e:
+                        self.log("载入演示结果失败: %s" % e)
+            threading.Thread(target=self._poll_loop, daemon=True).start()
+
+        def _poll_loop(self):
+            while True:
+                time.sleep(3)
+                try:
+                    if self.connected and not self.busy:
+                        subs = recent_subjects(self.log_path)
+                        if subs and subs != self.last_subs:
+                            self.log("检测到新的对局名单（%d 人），自动刷新…" % len(subs))
+                            self.start_refresh()
+                except Exception:
+                    pass
+
+        def start_connect(self):
+            if self.connected:
+                return self.start_refresh()
+            with self.lock:
+                if self.busy:
+                    return False
+                self.busy = True
+            self.state = "connecting"
+            self.status = "正在启用数据桥…"
+            threading.Thread(target=self._connect_job, daemon=True).start()
+            return True
+
+        def _connect_job(self):
+            try:
+                b = self.bridge
+                b.start_mitm()
+                b.install_ca()
+                since = time.time() - 2
+                b.set_proxy_on()
+                self.connected = False
+                self.state = "waiting"
+                self.status = "等待 WeGame 页面刷新…"
+                self.log("请切到 WeGame → 无畏契约 页面，点左上角 ↻ 刷新一次（只需一次）。")
+                ok = b.wait_agent(since, timeout=300, stop_flag=lambda: self.stop_flag)
+                if not ok:
+                    if self.stop_flag:
+                        self.state = "idle"
+                        self.status = "已取消"
+                    else:
+                        self.state = "error"
+                        self.status = "等待超时：请在 WeGame 里点一次刷新，然后重新点①"
+                        self.log("等待超时：没等到 WeGame 页面里的桥接脚本。请点①重试。")
+                    return
+                self.connected = True
+                self.state = "connected"
+                self.status = "WeGame 已连接 ✓"
+                self.log("WeGame 页面已接入，开始读取本局名单并查询…")
+                self._fetch_sync()
+            except Exception as e:
+                self.state = "error"
+                self.status = "出错：%s" % e
+                self.log("错误: %s" % e)
+            finally:
+                self.busy = False
+
+        def start_refresh(self):
+            if not self.connected:
+                return self.start_connect()
+            with self.lock:
+                if self.busy:
+                    return False
+                self.busy = True
+            threading.Thread(target=self._refresh_job, daemon=True).start()
+            return True
+
+        def _refresh_job(self):
+            try:
+                self._fetch_sync()
+            except Exception as e:
+                self.log("刷新出错: %s" % e)
+                self.state = "connected"
+                self.status = "刷新出错：%s" % e
+            finally:
+                self.busy = False
+
+        def _fetch_sync(self):
+            linfo = log_match_info(self.log_path)
+            subs = linfo["subjects"]
+            if not subs:
+                self.log("日志里还没找到对局名单（Subject）。请先进入/打完一局。")
+                self.state = "connected"
+                self.status = "日志里没有对局名单"
+                return
+            self.state = "fetching"
+            self.status = "正在查询 %d 名玩家…" % len(subs)
+            self.log("最近一局名单 %d 人，开始查询…" % len(subs))
+            data = self.bridge.query_all(subs, log_info=linfo)
+            self.data = data
+            self.last_subs = subs
+            try:
+                RESULT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            except Exception:
+                pass
+            self.state = "connected"
+            self.status = "已更新 ✓ %s" % time.strftime("%H:%M:%S")
+            self.log("已更新 %d 名玩家数据。" % len(data["players"]))
+
+        def pick_log(self):
+            """弹系统文件选择框，手动指定 ShooterGame.log（找不到日志的机器用）。"""
+            def job():
+                try:
+                    out_file = DATA_DIR / "picked_log.txt"
+                    try:
+                        out_file.unlink()
+                    except Exception:
+                        pass
+                    ps = (
+                        "Add-Type -AssemblyName System.Windows.Forms; "
+                        "$o = New-Object System.Windows.Forms.Form; $o.TopMost = $true; "
+                        "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+                        "$d.Title = 'Select ShooterGame.log  (VALORANT\\live\\ShooterGame\\Saved\\Logs)'; "
+                        "$d.Filter = 'ShooterGame.log|ShooterGame.log|All files|*.*'; "
+                        "if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { "
+                        "[IO.File]::WriteAllText('%s', $d.FileName, (New-Object Text.UTF8Encoding($false))) }"
+                        % str(out_file).replace("'", "''")
+                    )
+                    subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                                   capture_output=True, timeout=600, creationflags=NO_WINDOW)
+                    if out_file.exists():
+                        p = Path(out_file.read_text(encoding="utf-8").strip())
+                        if p.exists():
+                            self.log_path = p
+                            c = cfg_load()
+                            c["log_path"] = str(p)
+                            cfg_save(c)
+                            self.last_subs = recent_subjects(p)
+                            self.log("日志路径已设为: %s（最近一局名单 %d 人）" % (p, len(self.last_subs)))
+                        else:
+                            self.log("所选文件不存在: %s" % p)
+                except Exception as e:
+                    self.log("选择日志文件失败: %s" % e)
+            threading.Thread(target=job, daemon=True).start()
+
+        def request_stop(self):
+            self.stop_flag = True
+            def job():
+                try:
+                    self.bridge.stop()
+                except Exception as e:
+                    self.log("停止出错: %s" % e)
+                finally:
+                    self.connected = False
+                    self.stop_flag = False
+                    self.state = "idle"
+                    self.status = "已断开 · 系统代理与证书已还原"
+                    self.log("已停止代理桥，系统代理与证书已还原。")
+            threading.Thread(target=job, daemon=True).start()
+
+        def shutdown(self):
+            def job():
+                try:
+                    self.bridge.stop()
+                except Exception:
+                    pass
+                try:
+                    kill_edge_profile()
+                except Exception:
+                    pass
+                try:
+                    kill_shell()
+                except Exception:
+                    pass
+                try:
+                    self.httpd.shutdown()
+                except Exception:
+                    pass
+                try:
+                    (DATA_DIR / "ui_port.txt").unlink()
+                except Exception:
+                    pass
+                time.sleep(0.3)
+                os._exit(0)
+            threading.Thread(target=job, daemon=True).start()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "ValorantCNLive/1.0"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, body, ctype="application/json; charset=utf-8"):
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except Exception:
+                pass
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path in ("/", "/index.html"):
+                self._send(200, HTML, "text/html; charset=utf-8")
+            elif path == "/api/state":
+                self._send(200, json.dumps(self.server.app.snapshot(), ensure_ascii=False))
+            else:
+                self._send(404, '{"ok":false}')
+
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            app = self.server.app
+            if path == "/api/connect":
+                self._send(200, json.dumps({"ok": app.start_connect()}))
+            elif path == "/api/refresh":
+                self._send(200, json.dumps({"ok": app.start_refresh()}))
+            elif path == "/api/stop":
+                app.request_stop()
+                self._send(200, '{"ok":true}')
+            elif path == "/api/picklog":
+                app.pick_log()
+                self._send(200, '{"ok":true}')
+            elif path == "/api/quit":
+                self._send(200, '{"ok":true}')
+                app.shutdown()
+            else:
+                self._send(404, '{"ok":false}')
+
+    app = WebApp()
+    app.boot()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.daemon_threads = True
+    httpd.app = app
+    app.httpd = httpd
+    port = httpd.server_address[1]
+    url = "http://127.0.0.1:%d/" % port
+    try:
+        (DATA_DIR / "ui_port.txt").write_text(str(port), encoding="utf-8")
+    except Exception:
+        pass
+
+    def idle_watch():
+        while True:
+            time.sleep(2)
+            if app.ui_was_seen and time.time() - app.last_poll > 15:
+                app.log("界面窗口已关闭，程序退出并还原系统。")
+                app.shutdown()
+                return
+    threading.Thread(target=idle_watch, daemon=True).start()
+
+    edge = None
+    for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+              r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
+        if os.path.exists(p):
+            edge = p
+            break
+    try:
+        if launch_shell(url) is not None:
+            pass  # 自带圆角窗口宿主
+        elif edge and "--browser" not in sys.argv:
+            profile = DATA_DIR / "edge_profile"
+            profile.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen([edge, "--app=" + url, "--user-data-dir=%s" % profile,
+                              "--window-size=998,628", "--no-first-run", "--no-default-browser-check",
+                              "--disable-extensions", "--disable-features=msEdgeSidebarV2"],
+                             creationflags=NO_WINDOW if os.name == "nt" else 0)
+        else:
+            webbrowser.open(url)
+    except Exception:
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    finally:
+        try:
+            app.bridge.stop()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    if "--mitmdump" in sys.argv:
+        # exe 自带 mitmproxy：同进程以 mitmdump 模式运行（由主界面进程拉起）
+        sys.argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a != "--mitmdump"]
+        if sys.stdout is None or sys.stderr is None:
+            try:
+                lp = os.environ.get("VACNL_MITM_LOG")
+                f = open(lp, "a", encoding="utf-8", errors="replace", buffering=1) if lp else open(os.devnull, "w")
+            except Exception:
+                f = open(os.devnull, "w")
+            if sys.stdout is None:
+                sys.stdout = f
+            if sys.stderr is None:
+                sys.stderr = f
+        from mitmproxy.tools.main import mitmdump
+        sys.exit(mitmdump() or 0)
+    if "--selftest" in sys.argv:
+        sys.exit(selftest() or 0)
+    try:
+        run_gui()
+    except Exception:
+        import traceback
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "ui_error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        except Exception:
+            pass
+        raise

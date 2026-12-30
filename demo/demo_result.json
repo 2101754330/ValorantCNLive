@@ -1,0 +1,969 @@
+{
+ "sid": "d816f426-48ea-f052-117f-9697a155b319",
+ "season_name": "V26 第六幕",
+ "self_subject": "11111111-1111-4111-8111-000000000001",
+ "fetched_at": 1798625170.9411364,
+ "players": [
+  {
+   "subject": "11111111-1111-4111-8111-000000000001",
+   "self": true,
+   "name": "夜航星#1024",
+   "level": 2,
+   "tier": 0,
+   "tier_label": "未定级",
+   "max_tier": 0,
+   "max_tier_label": "未定级",
+   "games": 5,
+   "winrate": 0.8,
+   "kd": 3.1176470588235294,
+   "acs": 398.5028075969975,
+   "hs": 0.4326923076923077,
+   "adr": 262.34375,
+   "radar_kd": 3.1176470588235294,
+   "kills": 45,
+   "deaths": 17,
+   "assists": 8,
+   "agents": [
+    {
+     "name": "不死鸟",
+     "games": "5",
+     "win_rate": 0.8,
+     "kda": 3.117647,
+     "acs": 398.5028075969975
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 00:09:02",
+     "map": "Infinity",
+     "k": 9,
+     "d": 6,
+     "a": 2,
+     "score": "2741",
+     "rounds": 7,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "eb93336a-449b-9c1b-0a54-a891f7921d69",
+     "agent_name": "不死鸟"
+    },
+    {
+     "time": "2026-12-29 23:56:00",
+     "map": "Rook",
+     "k": 7,
+     "d": 2,
+     "a": 3,
+     "score": "2395",
+     "rounds": 6,
+     "won": 1,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "eb93336a-449b-9c1b-0a54-a891f7921d69",
+     "agent_name": "不死鸟"
+    }
+   ],
+   "team": 0,
+   "agent_now": "不死鸟",
+   "agent_src": "match",
+   "match": {
+    "agent": "不死鸟",
+    "k": 5,
+    "d": 4,
+    "a": 1,
+    "won": 0,
+    "rounds": 21,
+    "rounds_won": 8,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   }
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000002",
+   "self": false,
+   "name": "橘子汽水#2333",
+   "level": 199,
+   "tier": 15,
+   "tier_label": "铂金1",
+   "max_tier": 15,
+   "max_tier_label": "铂金1",
+   "games": 879,
+   "winrate": 0.5517633674630261,
+   "kd": 1.981070628943619,
+   "acs": 317.38264087779766,
+   "hs": 0.19337895909597327,
+   "adr": 168.725902,
+   "radar_kd": 1.981070628943619,
+   "kills": 7106,
+   "deaths": 4913,
+   "assists": 2627,
+   "agents": [
+    {
+     "name": "贤者",
+     "games": "82",
+     "win_rate": 0.54878,
+     "kda": 1.691989,
+     "acs": 286.78919238081767
+    },
+    {
+     "name": "铁臂",
+     "games": "69",
+     "win_rate": 0.536232,
+     "kda": 1.866817,
+     "acs": 319.55033454091273
+    },
+    {
+     "name": "奇乐",
+     "games": "44",
+     "win_rate": 0.409091,
+     "kda": 2.211823,
+     "acs": 350.63481411476096
+    },
+    {
+     "name": "炼狱",
+     "games": "41",
+     "win_rate": 0.560976,
+     "kda": 2.38806,
+     "acs": 341.0360829958764
+    },
+    {
+     "name": "幽影",
+     "games": "40",
+     "win_rate": 0.6,
+     "kda": 1.864583,
+     "acs": 290.66408808392634
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 02:34:40",
+     "map": "Jam",
+     "k": 11,
+     "d": 4,
+     "a": 4,
+     "score": "3651",
+     "rounds": 9,
+     "won": 1,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "5f8d3a7f-467b-97f3-062c-13acf203c006",
+     "agent_name": "铁臂"
+    },
+    {
+     "time": "2026-12-30 02:16:39",
+     "map": "Jam",
+     "k": 8,
+     "d": 5,
+     "a": 1,
+     "score": "2099",
+     "rounds": 6,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "5f8d3a7f-467b-97f3-062c-13acf203c006",
+     "agent_name": "铁臂"
+    }
+   ],
+   "team": 0,
+   "match": {
+    "agent": "铁臂",
+    "k": 8,
+    "d": 5,
+    "a": 1,
+    "won": 0,
+    "rounds": 6,
+    "rounds_won": 1,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   },
+   "agent_now": "铁臂",
+   "agent_src": "match"
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000003",
+   "self": false,
+   "name": "凌晨三点半#7788",
+   "level": 183,
+   "tier": 17,
+   "tier_label": "铂金3",
+   "max_tier": 18,
+   "max_tier_label": "钻石1",
+   "games": 209,
+   "winrate": 0.44976076555023925,
+   "kd": 1.5595078898101096,
+   "acs": 298.92592246653334,
+   "hs": 0.2750348397372088,
+   "adr": 159.065394,
+   "radar_kd": 1.5595078898101096,
+   "kills": 4453,
+   "deaths": 3739,
+   "assists": 1378,
+   "agents": [
+    {
+     "name": "暮蝶",
+     "games": "42",
+     "win_rate": 0.452381,
+     "kda": 1.553763,
+     "acs": 316.8519881409045
+    },
+    {
+     "name": "芮娜",
+     "games": "34",
+     "win_rate": 0.5,
+     "kda": 1.555336,
+     "acs": 305.94594159902266
+    },
+    {
+     "name": "捷风",
+     "games": "29",
+     "win_rate": 0.37931,
+     "kda": 1.308789,
+     "acs": 267.59259330980643
+    },
+    {
+     "name": "尚勃勒",
+     "games": "20",
+     "win_rate": 0.2,
+     "kda": 1.382979,
+     "acs": 289.63273670023955
+    },
+    {
+     "name": "不死鸟",
+     "games": "12",
+     "win_rate": 0.333333,
+     "kda": 1.573864,
+     "acs": 295.30242804700873
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 17:37:23",
+     "map": "Infinity",
+     "k": 23,
+     "d": 12,
+     "a": 8,
+     "score": "9005",
+     "rounds": 21,
+     "won": 1,
+     "tier": 17,
+     "queue": "competitive",
+     "agent": "320b2a48-4d9b-a075-30f1-1f93a9b638fa",
+     "agent_name": "猎枭"
+    },
+    {
+     "time": "2026-12-30 02:16:39",
+     "map": "Jam",
+     "k": 4,
+     "d": 6,
+     "a": 1,
+     "score": "1184",
+     "rounds": 6,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "add6443a-41bd-e414-f6ad-e58d267f4e95",
+     "agent_name": "捷风"
+    }
+   ],
+   "team": 0,
+   "match": {
+    "agent": "捷风",
+    "k": 4,
+    "d": 6,
+    "a": 1,
+    "won": 0,
+    "rounds": 6,
+    "rounds_won": 1,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   },
+   "agent_now": "捷风",
+   "agent_src": "match"
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000004",
+   "self": false,
+   "name": "雾岛听风#4521",
+   "level": 60,
+   "tier": 7,
+   "tier_label": "青铜2",
+   "max_tier": 8,
+   "max_tier_label": "青铜3",
+   "games": 209,
+   "winrate": 0.44019138755980863,
+   "kd": 1.2779043280182232,
+   "acs": 237.04412698645697,
+   "hs": 0.22346752058554437,
+   "adr": 139.802299,
+   "radar_kd": 1.2779043280182232,
+   "kills": 2927,
+   "deaths": 3073,
+   "assists": 1000,
+   "agents": [
+    {
+     "name": "芮娜",
+     "games": "82",
+     "win_rate": 0.536585,
+     "kda": 1.431777,
+     "acs": 258.22310637752815
+    },
+    {
+     "name": "贤者",
+     "games": "26",
+     "win_rate": 0.384615,
+     "kda": 1.041551,
+     "acs": 159.30474161483667
+    },
+    {
+     "name": "捷风",
+     "games": "22",
+     "win_rate": 0.318182,
+     "kda": 1.405063,
+     "acs": 278.9754180855725
+    },
+    {
+     "name": "暮蝶",
+     "games": "18",
+     "win_rate": 0.555556,
+     "kda": 1.211321,
+     "acs": 252.6366655550693
+    },
+    {
+     "name": "遐思",
+     "games": "14",
+     "win_rate": 0.428571,
+     "kda": 1.060109,
+     "acs": 194.0151544853622
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 16:08:55",
+     "map": "Plummet",
+     "k": 11,
+     "d": 16,
+     "a": 7,
+     "score": "3952",
+     "rounds": 19,
+     "won": 0,
+     "tier": 7,
+     "queue": "competitive",
+     "agent": "1dbf2edd-4729-0984-3115-daa5eed44993",
+     "agent_name": "暮蝶"
+    },
+    {
+     "time": "2026-12-30 15:36:45",
+     "map": "Duality",
+     "k": 13,
+     "d": 9,
+     "a": 4,
+     "score": "4627",
+     "rounds": 18,
+     "won": 1,
+     "tier": 7,
+     "queue": "competitive",
+     "agent": "569fdd95-4d10-43ab-ca70-79becc718b46",
+     "agent_name": "贤者"
+    }
+   ],
+   "team": 0,
+   "agent_now": "维斯",
+   "agent_src": "match",
+   "match": {
+    "agent": "维斯",
+    "k": 6,
+    "d": 7,
+    "a": 2,
+    "won": 0,
+    "rounds": 21,
+    "rounds_won": 8,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   }
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000005",
+   "self": false,
+   "name": "不熬夜的猫#0912",
+   "level": 1,
+   "tier": 0,
+   "tier_label": "未定级",
+   "max_tier": 0,
+   "max_tier_label": "未定级",
+   "games": 2,
+   "winrate": 0,
+   "kd": 0.5454545454545454,
+   "acs": 146.16451899122623,
+   "hs": 0.38461538461538464,
+   "adr": 85.916667,
+   "radar_kd": 0.5454545454545454,
+   "kills": 6,
+   "deaths": 11,
+   "assists": 0,
+   "agents": [
+    {
+     "name": "炼狱",
+     "games": "1",
+     "win_rate": 0,
+     "kda": 0.8,
+     "acs": 151.23472875141096
+    },
+    {
+     "name": "不死鸟",
+     "games": "1",
+     "win_rate": 0,
+     "kda": 0.333333,
+     "acs": 141.0943092310415
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 02:16:39",
+     "map": "Jam",
+     "k": 4,
+     "d": 5,
+     "a": 0,
+     "score": "907",
+     "rounds": 6,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "9f0d8ba9-4140-b941-57d3-a7ad57c6b417",
+     "agent_name": "炼狱"
+    },
+    {
+     "time": "2026-12-30 02:02:43",
+     "map": "Pitt",
+     "k": 2,
+     "d": 6,
+     "a": 0,
+     "score": "847",
+     "rounds": 6,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "eb93336a-449b-9c1b-0a54-a891f7921d69",
+     "agent_name": "不死鸟"
+    }
+   ],
+   "team": 0,
+   "match": {
+    "agent": "炼狱",
+    "k": 4,
+    "d": 5,
+    "a": 0,
+    "won": 0,
+    "rounds": 6,
+    "rounds_won": 1,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   },
+   "agent_now": "炼狱",
+   "agent_src": "match"
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000006",
+   "self": false,
+   "name": "小熊软糖#5566",
+   "level": 94,
+   "tier": 13,
+   "tier_label": "黄金2",
+   "max_tier": 13,
+   "max_tier_label": "黄金2",
+   "games": 42,
+   "winrate": 0.5238095238095238,
+   "kd": 1.7458866544789762,
+   "acs": 310.6039781110164,
+   "hs": 0.2537105751391466,
+   "adr": 184.8602,
+   "radar_kd": 1.7458866544789762,
+   "kills": 776,
+   "deaths": 547,
+   "assists": 179,
+   "agents": [
+    {
+     "name": "不死鸟",
+     "games": "18",
+     "win_rate": 0.611111,
+     "kda": 1.77551,
+     "acs": 316.4493359804923
+    },
+    {
+     "name": "捷风",
+     "games": "6",
+     "win_rate": 0.333333,
+     "kda": 1.477273,
+     "acs": 315.9064013768685
+    },
+    {
+     "name": "霓虹",
+     "games": "5",
+     "win_rate": 0.4,
+     "kda": 0.870968,
+     "acs": 221.63355072063297
+    },
+    {
+     "name": "尚勃勒",
+     "games": "4",
+     "win_rate": 0.5,
+     "kda": 2.363636,
+     "acs": 268.41683898525383
+    },
+    {
+     "name": "零",
+     "games": "2",
+     "win_rate": 0.5,
+     "kda": 1.076923,
+     "acs": 192.8969210870402
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 02:16:39",
+     "map": "Jam",
+     "k": 8,
+     "d": 1,
+     "a": 2,
+     "score": "2481",
+     "rounds": 6,
+     "won": 1,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "22697a3d-45bf-8dd7-4fec-84a9e28c69d7",
+     "agent_name": "尚勃勒"
+    },
+    {
+     "time": "2026-12-30 02:02:45",
+     "map": "Canyon",
+     "k": 24,
+     "d": 9,
+     "a": 1,
+     "score": "7129",
+     "rounds": 19,
+     "won": 1,
+     "tier": 0,
+     "queue": "unrated",
+     "agent": "a3bfb853-43b2-7238-a4f1-ad90e9e46bcc",
+     "agent_name": "芮娜"
+    }
+   ],
+   "team": 1,
+   "match": {
+    "agent": "尚勃勒",
+    "k": 8,
+    "d": 1,
+    "a": 2,
+    "won": 1,
+    "rounds": 6,
+    "rounds_won": 5,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   },
+   "agent_now": "尚勃勒",
+   "agent_src": "match"
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000007",
+   "self": false,
+   "name": "白桃乌龙#8080",
+   "level": 73,
+   "tier": 15,
+   "tier_label": "铂金1",
+   "max_tier": 15,
+   "max_tier_label": "铂金1",
+   "games": 238,
+   "winrate": 0.5084033613445378,
+   "kd": 1.5037485582468282,
+   "acs": 303.9976619017016,
+   "hs": 0.37838730998017184,
+   "adr": 172.473705,
+   "radar_kd": 1.5037485582468282,
+   "kills": 4268,
+   "deaths": 3468,
+   "assists": 947,
+   "agents": [
+    {
+     "name": "捷风",
+     "games": "53",
+     "win_rate": 0.471698,
+     "kda": 1.421669,
+     "acs": 294.9575122897942
+    },
+    {
+     "name": "黑梦",
+     "games": "27",
+     "win_rate": 0.666667,
+     "kda": 1.610063,
+     "acs": 309.776646170223
+    },
+    {
+     "name": "遐思",
+     "games": "19",
+     "win_rate": 0.368421,
+     "kda": 1.726257,
+     "acs": 309.297982146869
+    },
+    {
+     "name": "暮蝶",
+     "games": "14",
+     "win_rate": 0.714286,
+     "kda": 1.460227,
+     "acs": 288.6324719563312
+    },
+    {
+     "name": "猎枭",
+     "games": "8",
+     "win_rate": 0.375,
+     "kda": 1.299213,
+     "acs": 262.9500217052713
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 17:52:22",
+     "map": "Plummet",
+     "k": 9,
+     "d": 6,
+     "a": 2,
+     "score": "3226",
+     "rounds": 14,
+     "won": 1,
+     "tier": 15,
+     "queue": "competitive",
+     "agent": "22697a3d-45bf-8dd7-4fec-84a9e28c69d7",
+     "agent_name": "尚勃勒"
+    },
+    {
+     "time": "2026-12-30 17:27:45",
+     "map": "Triad",
+     "k": 5,
+     "d": 18,
+     "a": 2,
+     "score": "1304",
+     "rounds": 22,
+     "won": 0,
+     "tier": 15,
+     "queue": "competitive",
+     "agent": "add6443a-41bd-e414-f6ad-e58d267f4e95",
+     "agent_name": "捷风"
+    }
+   ],
+   "team": 1,
+   "agent_now": "幽影",
+   "agent_src": "match",
+   "match": {
+    "agent": "幽影",
+    "k": 7,
+    "d": 6,
+    "a": 3,
+    "won": 1,
+    "rounds": 21,
+    "rounds_won": 13,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   }
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000008",
+   "self": false,
+   "name": "月亮邮差#3210",
+   "level": 117,
+   "tier": 0,
+   "tier_label": "未定级",
+   "max_tier": 0,
+   "max_tier_label": "未定级",
+   "games": 57,
+   "winrate": 0.6140350877192983,
+   "kd": 1.6822580645161291,
+   "acs": 281.1942806937494,
+   "hs": 0.2354581673306773,
+   "adr": 136.140684,
+   "radar_kd": 1.6822580645161291,
+   "kills": 751,
+   "deaths": 620,
+   "assists": 292,
+   "agents": [
+    {
+     "name": "幽影",
+     "games": "10",
+     "win_rate": 0.4,
+     "kda": 1.160494,
+     "acs": 239.87899702276871
+    },
+    {
+     "name": "贤者",
+     "games": "6",
+     "win_rate": 0.666667,
+     "kda": 2.038462,
+     "acs": 279.3680960565994
+    },
+    {
+     "name": "零",
+     "games": "4",
+     "win_rate": 0.25,
+     "kda": 1.4,
+     "acs": 273.33595454747126
+    },
+    {
+     "name": "霓虹",
+     "games": "2",
+     "win_rate": 1,
+     "kda": 3.5,
+     "acs": 465.66727737445683
+    },
+    {
+     "name": "K/O",
+     "games": "2",
+     "win_rate": 1,
+     "kda": 3,
+     "acs": 333.28866809584736
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 03:50:04",
+     "map": "HURM_HighTide",
+     "k": 22,
+     "d": 17,
+     "a": 4,
+     "score": "6501",
+     "rounds": 1,
+     "won": 0,
+     "tier": 0,
+     "queue": "hurm",
+     "agent": "eb93336a-449b-9c1b-0a54-a891f7921d69",
+     "agent_name": "不死鸟"
+    },
+    {
+     "time": "2026-12-30 03:38:47",
+     "map": "HURM_HighTide",
+     "k": 23,
+     "d": 16,
+     "a": 1,
+     "score": "6158",
+     "rounds": 1,
+     "won": 1,
+     "tier": 0,
+     "queue": "hurm",
+     "agent": "0e38b510-41a8-5780-5e8f-568b2a4f2d6c",
+     "agent_name": "壹决"
+    }
+   ],
+   "team": 1,
+   "agent_now": "霓虹",
+   "agent_src": "match",
+   "match": {
+    "agent": "霓虹",
+    "k": 10,
+    "d": 4,
+    "a": 2,
+    "won": 1,
+    "rounds": 21,
+    "rounds_won": 13,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   }
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000009",
+   "self": false,
+   "name": "长安某#6677",
+   "level": 25,
+   "tier": 0,
+   "tier_label": "未定级",
+   "max_tier": 0,
+   "max_tier_label": "未定级",
+   "games": 173,
+   "winrate": 0.5606936416184971,
+   "kd": 1,
+   "acs": 148.61155711374673,
+   "hs": 0.13318428617055253,
+   "adr": 59.945851,
+   "radar_kd": 1,
+   "kills": 682,
+   "deaths": 1338,
+   "assists": 656,
+   "agents": [
+    {
+     "name": "贤者",
+     "games": "83",
+     "win_rate": 0.614458,
+     "kda": 0.912879,
+     "acs": 146.61827608575416
+    },
+    {
+     "name": "斯凯",
+     "games": "36",
+     "win_rate": 0.472222,
+     "kda": 1.068063,
+     "acs": 179.86693673612282
+    },
+    {
+     "name": "黑梦",
+     "games": "27",
+     "win_rate": 0.555556,
+     "kda": 0.816832,
+     "acs": 108.31753019718745
+    },
+    {
+     "name": "不死鸟",
+     "games": "2",
+     "win_rate": 0,
+     "kda": 0.076923,
+     "acs": 64.0936928324745
+    },
+    {
+     "name": "猎枭",
+     "games": "0",
+     "win_rate": 0,
+     "kda": 0,
+     "acs": 0
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 06:39:49",
+     "map": "Bonsai",
+     "k": 1,
+     "d": 6,
+     "a": 1,
+     "score": "722",
+     "rounds": 7,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "6f2a04ca-43e0-be17-7f36-b3908627744d",
+     "agent_name": "斯凯"
+    },
+    {
+     "time": "2026-12-30 06:24:05",
+     "map": "Foxtrot",
+     "k": 1,
+     "d": 6,
+     "a": 1,
+     "score": "879",
+     "rounds": 8,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "6f2a04ca-43e0-be17-7f36-b3908627744d",
+     "agent_name": "斯凯"
+    }
+   ],
+   "team": 1,
+   "agent_now": "斯凯",
+   "agent_src": "match",
+   "match": {
+    "agent": "斯凯",
+    "k": 3,
+    "d": 8,
+    "a": 1,
+    "won": 1,
+    "rounds": 21,
+    "rounds_won": 13,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   }
+  },
+  {
+   "subject": "11111111-1111-4111-8111-000000000010",
+   "self": false,
+   "name": "山止川行#9900",
+   "level": 4,
+   "tier": 0,
+   "tier_label": "未定级",
+   "max_tier": 0,
+   "max_tier_label": "未定级",
+   "games": 12,
+   "winrate": 0.5,
+   "kd": 0.5759493670886076,
+   "acs": 110.68627299688664,
+   "hs": 0.14835164835164835,
+   "adr": 62.976378,
+   "radar_kd": 0.5759493670886076,
+   "kills": 42,
+   "deaths": 158,
+   "assists": 49,
+   "agents": [
+    {
+     "name": "贤者",
+     "games": "5",
+     "win_rate": 0.4,
+     "kda": 0.684211,
+     "acs": 93.04250990211277
+    },
+    {
+     "name": "芮娜",
+     "games": "3",
+     "win_rate": 0.666667,
+     "kda": 0.578947,
+     "acs": 119.69589584966263
+    },
+    {
+     "name": "不死鸟",
+     "games": "2",
+     "win_rate": 0.5,
+     "kda": 0.615385,
+     "acs": 119.73516593912747
+    },
+    {
+     "name": "壹决",
+     "games": "1",
+     "win_rate": 0,
+     "kda": 0.2,
+     "acs": 66.97020913051452
+    },
+    {
+     "name": "捷风",
+     "games": "1",
+     "win_rate": 1,
+     "kda": 1.166667,
+     "acs": 197.49449789431827
+    }
+   ],
+   "recent": [
+    {
+     "time": "2026-12-30 11:09:40",
+     "map": "Canyon",
+     "k": 2,
+     "d": 8,
+     "a": 4,
+     "score": "1402",
+     "rounds": 9,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "a3bfb853-43b2-7238-a4f1-ad90e9e46bcc",
+     "agent_name": "芮娜"
+    },
+    {
+     "time": "2026-12-30 10:51:37",
+     "map": "Rook",
+     "k": 0,
+     "d": 5,
+     "a": 1,
+     "score": "335",
+     "rounds": 5,
+     "won": 0,
+     "tier": 0,
+     "queue": "swiftplay",
+     "agent": "0e38b510-41a8-5780-5e8f-568b2a4f2d6c",
+     "agent_name": "壹决"
+    }
+   ],
+   "team": 1,
+   "agent_now": "捷风",
+   "agent_src": "match",
+   "match": {
+    "agent": "捷风",
+    "k": 5,
+    "d": 5,
+    "a": 2,
+    "won": 1,
+    "rounds": 21,
+    "rounds_won": 13,
+    "map": "Jam",
+    "time": "2026-12-30 02:16:39"
+   }
+  }
+ ]
+}

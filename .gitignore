@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtualenvs / build output
+.venv/
+.venv-build/
+venv/
+build/
+dist/
+*.spec.bak
+
+# Local runtime data (never commit)
+*.log
+*.jsonl
+last_result.json
+config.json
+cmd.json
+agent_seen.txt
+ui_port.txt
+webview2/
+mitmconf/
+runtime/
+runner/
+edge_profile/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
