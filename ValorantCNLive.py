@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 import winreg
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -68,6 +68,14 @@ SPAWNED_RE = re.compile(r"spawned=([A-Za-z0-9]+)_PC_C")
 GETPLAYER_RE = re.compile(r"Pregame_GetPlayer[^\n]*?/players/([0-9a-fA-F-]{36})")
 CURCHAR_RE = re.compile(r"Current character:\s*(?:Default__)?([A-Za-z0-9]+)_PC_C")
 LOCK_RE = re.compile(r"Pregame_(?:Lock|Select)Character[^\n]*?/(?:lock|select)/([0-9a-fA-F-]{36})")
+# 日志里同一局内队友和对手的 Subject 是分两批写入的：队友在 PREGAME 后 0~10 秒内，
+# 对手在约 40~80 秒后；间隔超过这个秒数就视为换了一批（对手）。
+TEAM_BATCH_GAP_SECONDS = 20
+# 组队好友不会写「Subject had empty display name」，只能从这句 MMR 查询日志里找回来；
+# 只回看选人开始前这段时间内的查询，作为本局同队好友的候选。
+MMR_FETCH_RE = re.compile(r"QueryName: \[MMR_FetchPlayer\][^\n]*?/mmr/v1/players/([0-9a-fA-F-]{36})")
+PARTY_LOOKBACK_SECONDS = 7200
+PLACEHOLDER_NAME_RE = re.compile(r"^玩家(\d+)$")
 
 # WeGame 助手 JS 里的段位表 (Tier -> 段位名)
 RANK_TABLE = [(27, "源能战魂"), (24, "神话"), (21, "超凡"), (18, "钻石"), (15, "铂金"),
@@ -191,81 +199,86 @@ def detect_log_path():
     return DEFAULT_LOGS[0]
 
 
-def recent_subjects(log_path, n=10):
-    """当前这一局的 subject 名单（含对手）。
-
-    优先用日志里最近一次「Loopstate changed from MENUS to PREGAME」（进入选人阶段）作边界：
-    实测选人阶段先写入 4 个队友，约 1 分钟后写入 5 个对手（都发生在进游戏之前）；
-    自己（登录时写过一次）不在边界之后，由 query_all 里用 GetRoleInfo 补在最前面。
-    没有选人记录时（训练场/旧日志）退回：取文件末尾最近 n 个不重复的 subject。
-    """
+def _log_line_dt(line):
+    """日志行开头的 UTC 时间戳（不带 +8 小时）。"""
+    m = LOG_TS_RE.match(line)
+    if not m:
+        return None
     try:
-        txt = Path(log_path).read_text(encoding="utf-8", errors="ignore")
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                        int(m.group(4)), int(m.group(5)), int(m.group(6)))
     except Exception:
-        return []
+        return None
+
+
+def _last_pregame_boundary(txt):
+    """最近一次进入选人阶段（PREGAME）的边界。返回 (match, 行首, 行尾, 该行原始时间)。"""
     m = None
     for mm in PREGAME_RE.finditer(txt):
         m = mm
-    if m is not None:
-        subs = []
-        for sm in SUBJ_RE.finditer(txt, m.end()):
-            s = sm.group(1).lower()
-            if s not in subs:
-                subs.append(s)
-        if subs:
-            return subs[:n]
-    subs = [x.lower() for x in SUBJ_RE.findall(txt)]
-    seen = []
-    for s in reversed(subs):
-        if s not in seen:
-            seen.append(s)
-        if len(seen) >= n:
-            break
-    return list(reversed(seen))
+    if m is None:
+        return None, 0, 0, None
+    ls = txt.rfind("\n", 0, m.start()) + 1
+    le = txt.find("\n", m.end())
+    if le < 0:
+        le = len(txt)
+    return m, ls, le, _log_line_dt(txt[ls:le])
+
+
+def recent_subjects(log_path, n=10):
+    """当前这一局的 subject 名单（自己除外，由 query_all 补在最前面）。
+
+    名单顺序：组队好友 + 本局队友 + 对手；自己的好友不在 Subject 日志里，
+    由 log_match_info 从 MMR_FetchPlayer 查询日志里补回来。
+    """
+    return (log_match_info(log_path, n).get("subjects") or [])[:n]
 
 
 def log_match_info(log_path, n=10):
     """当前这一局名单 + 从日志里能直接看出的「本局英雄」线索。
 
+    名单/分队的日志依据：
+      * PREGAME 之后 0~10 秒内写入的 Subject 是队友，约 40~80 秒后写入的是对手；
+      * 组队好友（本地社交里已认识）不会触发「Subject had empty display name」，
+        只会在 MMR_FetchPlayer 的 /mmr/v1/players/<uid> 查询里和「自己」成批出现。
+        好友的 Subject 会在选人前被查出来，补进队伍最前面。
+
     日志里英雄信息的三个来源（只有 WeGame 查不到本局战绩时才用）：
       1. 选人/开局后 DisplayNameManager 会给部分玩家把显示名刷成英雄名（如 GameName=捷风），
-         紧随在该玩家的 Subject 日志之后，按顺序归属到最近的 Subject；
-      2. 对局中的 "[ReconnectSpectate] Connection restored player=<显示名> ... spawned=<代号>_PC_C_xxx"，
+         紧随在该玩家的 Subject 日志之后，按顺序归属到最近的 Subject（对手）；
+      2. 队友的显示名先写成「玩家1/玩家2…」，随后被刷新成英雄名（有的直接就是英雄名），
+         按占位名之后第 k 个刷新值还原该队友的英雄；
+      3. 对局中的 "[ReconnectSpectate] Connection restored player=<显示名> ... spawned=<代号>_PC_C_xxx"，
          把显示名对应到英雄代号（显示名与 WeGame 昵称一致，如「厉沧澜」）；
-      3. 自己锁定的英雄（Pregame_SelectCharacter/LockCharacter URL 里的英雄 UUID 或 Current character）。
-    返回 dict：subjects / pregame_local / by_subject / spawn_by_name / self_subject / self_agent。
+      4. 自己锁定的英雄（Pregame_SelectCharacter/LockCharacter URL 里的英雄 UUID 或 Current character）。
+    返回 dict：subjects / pregame_local / by_subject / spawn_by_name / self_subject / self_agent /
+              early / late / party / team_of。
     """
     info = {"subjects": [], "pregame_local": "", "by_subject": {}, "spawn_by_name": {},
-            "self_subject": "", "self_agent": ""}
+            "self_subject": "", "self_agent": "", "early": [], "late": [], "party": [],
+            "team_of": {}}
     try:
         txt = Path(log_path).read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return info
-    m = None
-    for mm in PREGAME_RE.finditer(txt):
-        m = mm
+
+    gm2 = None
+    for gm2 in GETPLAYER_RE.finditer(txt):
+        pass
+    if gm2 is not None:
+        info["self_subject"] = gm2.group(1).lower()
+
+    m, _ls, le, t0raw = _last_pregame_boundary(txt)
+    if t0raw is not None:
+        try:
+            info["pregame_local"] = (t0raw + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
     if m is not None:
-        ls = txt.rfind("\n", 0, m.start()) + 1
-        le = txt.find("\n", m.end())
-        line = txt[ls:le if le >= 0 else len(txt)]
-        tm = LOG_TS_RE.match(line)
-        if tm:
-            try:
-                dt = datetime(int(tm.group(1)), int(tm.group(2)), int(tm.group(3)),
-                              int(tm.group(4)), int(tm.group(5)), int(tm.group(6))) + timedelta(hours=8)
-                info["pregame_local"] = dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
-        seg = txt[m.end():]
-        subs = []
-        for sm in SUBJ_RE.finditer(seg):
-            s = sm.group(1).lower()
-            if s not in subs:
-                subs.append(s)
-                if len(subs) >= n:
-                    break
-        info["subjects"] = subs
+        seg = txt[le:]
     else:
+        seg = txt
+        # 没有选人记录时（训练场/旧日志）退回：取文件末尾最近 n 个不重复的 subject
         subs = [x.lower() for x in SUBJ_RE.findall(txt)]
         seen = []
         for s in reversed(subs):
@@ -274,13 +287,6 @@ def log_match_info(log_path, n=10):
             if len(seen) >= n:
                 break
         info["subjects"] = list(reversed(seen))
-        seg = txt
-
-    gm2 = None
-    for gm2 in GETPLAYER_RE.finditer(txt):
-        pass
-    if gm2 is not None:
-        info["self_subject"] = gm2.group(1).lower()
 
     lm = None
     for lm in LOCK_RE.finditer(seg):
@@ -294,21 +300,30 @@ def log_match_info(log_path, n=10):
         if cm is not None:
             info["self_agent"] = CODENAME_CN.get(cm.group(1), "")
 
-    subs_set = set(info["subjects"])
-    last_subj = ""
-    by_subject = {}
+    # 逐行解析 DisplayNameManager 的 Subject / GameName 记录，以及 Connection restored 行
+    first = {}      # subject -> (行号, 距 PREGAME 的秒数)
+    paired = {}     # subject -> [紧跟在它 Subject 行后面的 GameName]
+    loose = []      # [(行号, GameName)]：前面没有紧挨着新 Subject 的刷新记录
+    pending = None
     spawn_by_name = {}
-    for line in seg.splitlines():
+    for i, line in enumerate(seg.splitlines()):
         sm = SUBJ_RE.search(line)
         if sm:
-            last_subj = sm.group(1).lower()
+            s = sm.group(1).lower()
+            if s not in first:
+                dt = _log_line_dt(line)
+                off = (dt - t0raw).total_seconds() if (dt and t0raw) else 0.0
+                first[s] = (i, off)
+            pending = s
             continue
         gm = GAMENAME_RE.search(line)
         if gm:
-            if last_subj in subs_set:
-                nm = gm.group(1).strip()
-                if nm in AGENT_CN_SET:
-                    by_subject[last_subj] = nm
+            nm = gm.group(1).strip()
+            if pending is not None:
+                paired.setdefault(pending, []).append(nm)
+                pending = None
+            else:
+                loose.append((i, nm))
             continue
         if "Connection restored player=" in line:
             pm = SPAWN_RE.search(line)
@@ -318,6 +333,106 @@ def log_match_info(log_path, n=10):
                 nm = pm.group(1).strip().lower()
                 if cn and nm:
                     spawn_by_name[nm] = cn
+
+    by_subject = {}
+    early = []
+    late = []
+    party = []
+    if m is not None and first:
+        ordered = sorted(first.keys(), key=lambda s: (first[s][1], first[s][0]))
+        early = [s for s in ordered if first[s][1] <= TEAM_BATCH_GAP_SECONDS]
+        late = [s for s in ordered if first[s][1] > TEAM_BATCH_GAP_SECONDS]
+        if late:
+            # 真正的对局：队友最多 4 人（自己之外），对手最多 5 人
+            early = early[:4]
+            late = late[:5]
+            # ---- 对手英雄：Subject 块后紧跟的 GameName=英雄名（同名英雄可重复） ----
+            for s in late:
+                for nm in reversed(paired.get(s, [])):
+                    if nm in AGENT_CN_SET:
+                        by_subject[s] = nm
+                        break
+            # ---- 队友英雄：占位名（玩家N）逐步刷新成英雄名 / 或直接就是英雄名 ----
+            placeholder_of = {}
+            for s in early:
+                for nm in paired.get(s, []):
+                    if nm in AGENT_CN_SET:
+                        by_subject[s] = nm
+                    if PLACEHOLDER_NAME_RE.match(nm):
+                        placeholder_of[nm] = s
+            active = []
+            for _i, nm in loose:
+                if PLACEHOLDER_NAME_RE.match(nm) and nm not in active:
+                    active.append(nm)
+            plist = sorted(active, key=lambda p: int(PLACEHOLDER_NAME_RE.match(p).group(1)))
+            resolved = False
+            k = len(plist)
+            for P in plist:
+                occ = [j for j, (_i, nm) in enumerate(loose) if nm == P]
+                if not occ or P not in placeholder_of:
+                    continue
+                lj = occ[-1]
+                cand = loose[lj + k][1] if lj + k < len(loose) else ""
+                if cand not in AGENT_CN_SET:
+                    cand = ""
+                    for _i, nm in loose[lj + 1:]:
+                        if nm in AGENT_CN_SET:
+                            cand = nm
+                            break
+                if cand:
+                    by_subject[placeholder_of[P]] = cand
+                    resolved = True
+            if not resolved and early:
+                # 占位名一次都没单独刷新、直接刷成英雄名的少数对局：
+                # 未配对的英雄名只有一种时，归给占位号最大的那个队友。
+                loose_agents = Counter(nm for _i, nm in loose if nm in AGENT_CN_SET)
+                if len(loose_agents) == 1:
+                    nm = next(iter(loose_agents))
+                    ph_sub = []
+                    for s in early:
+                        for nm2 in paired.get(s, []):
+                            pm2 = PLACEHOLDER_NAME_RE.match(nm2)
+                            if pm2:
+                                ph_sub.append((int(pm2.group(1)), s))
+                    if ph_sub:
+                        ph_sub.sort()
+                        by_subject[ph_sub[-1][1]] = nm
+            # ---- 组队好友：选人前一段时间内被 MMR_FetchPlayer 查过、又不在本局 Subject 里的玩家 ----
+            if t0raw is not None:
+                cand = {}
+                for mm in MMR_FETCH_RE.finditer(txt):
+                    ls2 = txt.rfind("\n", 0, mm.start()) + 1
+                    qdt = _log_line_dt(txt[ls2:ls2 + 40])
+                    if qdt is None:
+                        continue
+                    u = mm.group(1).lower()
+                    if not u or u == info["self_subject"] or u in first:
+                        continue
+                    gap = (t0raw - qdt).total_seconds()
+                    if 0 <= gap <= PARTY_LOOKBACK_SECONDS and (u not in cand or gap < cand[u]):
+                        cand[u] = gap
+                missing = 4 - len(early)
+                if missing > 0:
+                    party = sorted(cand.keys(), key=lambda u: cand[u])[:missing]
+            info["subjects"] = (party + early + late)[:n]
+        else:
+            # 只看到第一批（选人取消/秒退，还没进游戏）：保持原样返回，不补好友
+            early = early[:n]
+            info["subjects"] = early
+        team_of = {}
+        if info["self_subject"]:
+            team_of[info["self_subject"]] = 0
+        for s in party:
+            team_of[s] = 0
+        for s in early:
+            team_of[s] = 0
+        for s in late:
+            team_of[s] = 1
+        info["early"] = early
+        info["late"] = late
+        info["party"] = party
+        info["team_of"] = team_of
+
     info["by_subject"] = by_subject
     info["spawn_by_name"] = spawn_by_name
     return info
@@ -708,6 +823,10 @@ class Bridge:
         players = []
         raw_battles = []
         uuid2name = dict(AGENT_NAMES)
+        # 日志给出的分队（0=我方，1=对手）；组队好友/人数不足一队时不能按位置硬切前 5 个
+        team_map = {}
+        for kk, vv in ((log_info or {}).get("team_of") or {}).items():
+            team_map[str(kk).lower()] = vv
         for k, s in enumerate(subjects):
             role = (jget(4 * k).get("role_info") or {})
             rep = (jget(4 * k + 1).get("season") or {})
@@ -737,6 +856,9 @@ class Bridge:
                     "won": b.get("wonMatch"), "tier": b.get("competitiveTier"),
                     "queue": b.get("queueId"), "agent": b.get("characterId", ""), "agent_name": "",
                 })
+            team = team_map.get(s)
+            if team is None:
+                team = 0 if k < 5 else 1
             players.append({
                 "subject": s, "self": s == my_subject,
                 "name": role.get("name") or "未知玩家#?",
@@ -751,7 +873,7 @@ class Bridge:
                 "radar_kd": radar.get("kda") or 0,
                 "kills": st.get("statsKills") or 0, "deaths": st.get("statsDeaths") or 0,
                 "assists": st.get("statsAssists") or 0,
-                "agents": agents, "recent": battles, "team": 0 if k < 5 else 1,
+                "agents": agents, "recent": battles, "team": team,
             })
         # 近期对局里顺便补上英雄名（后续「本局英雄」和详情里都能用）
         for p in players:
@@ -799,7 +921,7 @@ class Bridge:
             p["agent_now"] = an
             p["agent_src"] = "log" if an else ""
 
-        # 前 5 个 subject 是我方（自己 + 4 名队友），后 5 个是对手；
+        # 每个玩家的 team 由日志分队给出（好友+第一批 Subject 是队友，之后一批是对手）；
         # 蓝方在前、红方在后，队内自己排第一、其余按 ACS 降序
         players.sort(key=lambda p: (p["team"], 0 if p["self"] else 1, -(p["acs"] or 0)))
         return {"sid": sid, "season_name": season_name, "self_subject": my_subject,
